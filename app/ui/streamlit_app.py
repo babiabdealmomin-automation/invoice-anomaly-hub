@@ -2002,6 +2002,8 @@ def main() -> None:
                         msg=pe_vp.get_localized_message(lang),
                     )
                 )
+            except Exception as vp_err:
+                st.caption(f"ℹ️ {sanitize_error_message(vp_err)}")
 
         col_f1, col_f2 = st.columns(2)
         with col_f1:
