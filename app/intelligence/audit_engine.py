@@ -26,6 +26,11 @@ from app.intelligence.po_matcher import (
     ReferenceLineItem,
     match_invoice_against_po,
 )
+from app.security.plan_entitlements import (
+    enforce_po_matching_entitlement,
+    enforce_vendor_profiling_entitlement,
+    get_plan_policy,
+)
 
 DEFAULT_RULE_WEIGHTS: Dict[str, int] = {
     "ARITHMETIC_MISMATCH": 45,
@@ -196,15 +201,18 @@ def evaluate_invoice_audit(
     has_near_duplicate: bool = False,
     split_invoice_candidates: Optional[Sequence[Dict[str, Any]]] = None,
     rule_weights: Optional[Dict[str, int]] = None,
+    plan_tier: Optional[str] = None,
 ) -> AuditResult:
     """
-    Execute deterministic accounting & fraud rules on a single invoice and its lines.
-    Every triggered rule produces a StructuredAuditAlert with:
-    - rule_triggered
-    - evidence_comparison
-    - recommended_action
+    Execute deterministic accounting & fraud rules on a single invoice and its lines,
+    enforcing active subscription plan entitlements when `plan_tier` is supplied.
     """
-    weights = {**DEFAULT_RULE_WEIGHTS, **(rule_weights or {})}
+    policy = get_plan_policy(plan_tier) if plan_tier else None
+    if policy is not None and not policy.allow_custom_rule_weights:
+        weights = dict(DEFAULT_RULE_WEIGHTS)
+    else:
+        weights = {**DEFAULT_RULE_WEIGHTS, **(rule_weights or {})}
+
     hist_prices = {str(k).strip().lower(): float(v) for k, v in (historical_avg_prices or {}).items() if v}
     recent_invs = list(recent_vendor_invoices or [])
     split_cands = list(split_invoice_candidates or [])
@@ -560,10 +568,12 @@ def evaluate_invoice_audit(
         )
 
     # ------------------------------------------------------------------
-    # 11. 2-Way Purchase Order (PO) / Quotation Matching
+    # 11. 2-Way Purchase Order (PO) / Quotation Matching (Plan-Gated)
     # ------------------------------------------------------------------
     po_report: Optional[POMatchingReport] = None
     if reference_po_items:
+        if plan_tier is not None:
+            enforce_po_matching_entitlement(plan_tier)
         po_report = match_invoice_against_po(
             invoice=invoice,
             invoice_lines=lines,
@@ -598,7 +608,7 @@ def evaluate_invoice_audit(
                 )
 
     # ------------------------------------------------------------------
-    # 12. Vendor Behavioral Profiling: VENDOR_VOLUME_SPIKE
+    # 12. Vendor Behavioral Profiling: VENDOR_VOLUME_SPIKE (Plan-Gated)
     # ------------------------------------------------------------------
     w_vol = int(weights.get("VENDOR_VOLUME_SPIKE", 0))
     if (
@@ -608,6 +618,8 @@ def evaluate_invoice_audit(
         and vendor_historical_avg_invoice > 0
         and grand_total >= (vendor_historical_avg_invoice * vendor_volume_spike_multiplier)
     ):
+        if plan_tier is not None:
+            enforce_vendor_profiling_entitlement(plan_tier)
         multiple = grand_total / vendor_historical_avg_invoice
         total_score += w_vol
         alerts.append(
@@ -679,6 +691,7 @@ def evaluate_invoice_intelligence(
     near_duplicate_days: int = 7,
     procurement_threshold: float = 100000.0,
     rule_weights: Optional[Dict[str, int]] = None,
+    plan_tier: Optional[str] = None,
     **kwargs: Any,
 ) -> AuditResult:
     """
@@ -699,5 +712,6 @@ def evaluate_invoice_intelligence(
         near_duplicate_days=near_duplicate_days,
         procurement_threshold=procurement_threshold,
         rule_weights=rule_weights,
+        plan_tier=plan_tier,
         **kwargs,
     )

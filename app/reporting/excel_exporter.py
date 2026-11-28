@@ -7,6 +7,7 @@ Generates a multi-sheet audit workbook featuring:
    AutoFilter, clear financial number formatting (#,##0.00), soft pastel risk-level
    highlighting, automatic column widths (preventing ###), and wrapped text for
    long audit notes.
+Enforces subscription plan entitlement when `plan_tier` is supplied.
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ import pandas as pd
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+from app.security.plan_entitlements import enforce_export_entitlement
 
 
 def _normalize_risk_bucket(raw_risk: object) -> str:
@@ -35,15 +38,18 @@ def build_executive_excel_report(
     df_display: pd.DataFrame,
     currency: str = "SAR",
     lang: str = "ar",
+    plan_tier: Optional[str] = None,
 ) -> bytes:
     """
     Build a formatted Excel workbook bytes payload with a Summary sheet first
     and a styled, auto-fitted, frozen-header Invoices detail sheet second.
     """
+    if plan_tier is not None:
+        enforce_export_entitlement(plan_tier, "xlsx")
+
     wb = Workbook()
     is_rtl = lang == "ar"
 
-    # Sheet names by language
     summary_title = "ملخص التدقيق (Summary)" if lang == "ar" else ("Synthèse (Summary)" if lang == "fr" else "Summary")
     details_title = "تفاصيل الفواتير (Invoices)" if lang == "ar" else ("Factures (Invoices)" if lang == "fr" else "Invoices")
 
@@ -54,7 +60,6 @@ def build_executive_excel_report(
     ws_summary.views.sheetView[0].rightToLeft = is_rtl
     ws_details.views.sheetView[0].rightToLeft = is_rtl
 
-    # Styling palette (calm, executive accounting colors)
     thin_border_side = Side(style="thin", color="D1D5DB")
     cell_border = Border(
         left=thin_border_side,
@@ -69,15 +74,10 @@ def build_executive_excel_report(
     kpi_label_font = Font(name="Calibri", size=11, bold=True, color="1E293B")
     kpi_val_font = Font(name="Calibri", size=11, bold=False, color="0F172A")
 
-    # Calm pastel fills for risk rows/cells
-    fill_high = PatternFill(start_color="FDE8E8", end_color="FDE8E8", fill_type="solid")     # Soft red
-    fill_medium = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")   # Soft amber
-    fill_low = PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid")      # Soft green
-    fill_neutral = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    fill_high = PatternFill(start_color="FDE8E8", end_color="FDE8E8", fill_type="solid")
+    fill_medium = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    fill_low = PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid")
 
-    # -----------------------------------------------------------------------
-    # 1. Populate Executive `Summary` Sheet
-    # -----------------------------------------------------------------------
     total_invoices = len(df_raw)
     risk_buckets = (
         df_raw["risk_level"].apply(_normalize_risk_bucket)
@@ -192,9 +192,6 @@ def build_executive_excel_report(
     ws_summary.column_dimensions["B"].width = 28
     ws_summary.freeze_panes = "A5"
 
-    # -----------------------------------------------------------------------
-    # 2. Populate Detailed `Invoices` Sheet
-    # -----------------------------------------------------------------------
     if df_display.empty:
         out = BytesIO()
         wb.save(out)
@@ -212,7 +209,6 @@ def build_executive_excel_report(
     }
     score_col_names = {"risk_score", "extraction_confidence_score"}
 
-    # Write header row
     ws_details.row_dimensions[1].height = 28
     for c_idx, col_title in enumerate(headers, start=1):
         cell = ws_details.cell(row=1, column=c_idx, value=str(col_title))
@@ -225,12 +221,10 @@ def build_executive_excel_report(
             wrap_text=True,
         )
 
-    # Freeze top header row & enable AutoFilter across full table
     ws_details.freeze_panes = "A2"
     last_col_letter = get_column_letter(len(headers))
     ws_details.auto_filter.ref = f"A1:{last_col_letter}{len(df_display) + 1}"
 
-    # Track max content widths for auto-sizing columns
     col_max_widths: Dict[int, int] = {
         i: max(len(str(h)) + 6, 14) for i, h in enumerate(headers, start=1)
     }
@@ -291,7 +285,6 @@ def build_executive_excel_report(
                     wrap_text=True,
                 )
                 if is_long_text:
-                    # Estimate wrapped line count to avoid clipping long audit notes
                     target_w = 52 if raw_col_key == "summary_notes" else 30
                     col_max_widths[c_idx] = max(col_max_widths[c_idx], target_w)
                     explicit_lines = txt_val.count("\n") + 1
@@ -302,7 +295,6 @@ def build_executive_excel_report(
 
         ws_details.row_dimensions[excel_row].height = max(24, max_lines_in_row * 18)
 
-    # Apply generous column widths so ### never appears
     for c_idx, width_val in col_max_widths.items():
         col_letter = get_column_letter(c_idx)
         ws_details.column_dimensions[col_letter].width = min(max(width_val, 15), 60)

@@ -64,7 +64,7 @@ except ImportError:
             if cols and "reviewer_note" not in cols:
                 conn.execute(_sa_text("ALTER TABLE fact_invoices ADD COLUMN reviewer_note TEXT DEFAULT '';"))
 
-    def fetch_invoice_dispositions_map(engine):
+    def fetch_invoice_dispositions_map(engine, workspace_slug: str = "default"):
         with engine.begin() as conn:
             cols = {str(r[1]).lower() for r in conn.execute(_sa_text("PRAGMA table_info(fact_invoices);")).fetchall()}
             if "invoice_key" not in cols or "review_status" not in cols:
@@ -72,7 +72,7 @@ except ImportError:
             rows = conn.execute(_sa_text("SELECT invoice_key, COALESCE(NULLIF(TRIM(review_status), ''), 'PENDING'), COALESCE(reviewer_note, '') FROM fact_invoices;")).fetchall()
         return {int(r[0]): {"review_status": str(r[1]).upper(), "reviewer_note": str(r[2] or "")} for r in rows if r[0] is not None}
 
-    def update_invoice_disposition(engine, invoice_key: int, review_status: str, reviewer_note: str = "") -> None:
+    def update_invoice_disposition(engine, invoice_key: int, review_status: str, reviewer_note: str = "", workspace_slug: str = "default") -> None:
         with engine.begin() as conn:
             conn.execute(
                 _sa_text("UPDATE fact_invoices SET review_status = :s, reviewer_note = :n WHERE invoice_key = :k;"),
@@ -97,6 +97,19 @@ from app.warehouse.vendor_profiler import (
     fetch_all_vendor_profiles_dataframe,
 )
 from app.reporting.excel_exporter import build_executive_excel_report
+from app.security.plan_entitlements import (
+    PlanEntitlementError,
+    VALID_PLANS,
+    enforce_export_entitlement,
+    enforce_named_workspace_entitlement,
+    enforce_po_matching_entitlement,
+    enforce_upload_entitlements,
+    enforce_vendor_profiling_entitlement,
+    get_plan_display_name,
+    get_plan_policy,
+    get_workspace_plan,
+    set_workspace_plan,
+)
 try:
     from app.security.crypto_vault import (
         DecryptionIntegrityError,
@@ -163,6 +176,11 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "disclaimer_title": "⚖️ تنويه قانوني وخصوصية البيانات",
         "disclaimer_body": "تنويه قانوني وخصوصية البيانات: هذه المنصة أداة ذكية مساعدة للتدقيق المحاسبي وكشف الشذوذ، ولا تُعدّ مراجعة قانونية أو ضريبية معتمدة أو بديلاً عن المحاسب القانوني، وتبقى المسؤولية النهائية عن القرارات المالية على المستخدم. تُعالج المستندات في مساحة عمل معزولة ومشفّرة، مع إمكانية التصدير والحذف الفوري، ويُراعى الالتزام بسياسات حوكمة البيانات المعتمدة في مؤسستك.",
         "disclaimer_ack_btn": "✓ فهمت، إخفاء التنويه",
+        "sidebar_subscription": "💳 باقة الاشتراك والصلاحيات",
+        "subscription_tier_label": "باقة مساحة العمل الحالية",
+        "subscription_limits_caption": "الحد الأقصى للدفعة: {batch} ملف • سقف الفواتير: {quota} • الصيغ: {formats}",
+        "unlimited_label": "غير محدود",
+        "plan_locked_banner": "🔒 ميزة خارج الباقة ({plan}): {msg}",
         "sidebar_settings": "⚙️ إعدادات التدقيق",
         "sidebar_workspace_session": "🏢 مساحة العمل والجلسة المعزولة",
         "workspace_mode": "وضع العزل",
@@ -203,8 +221,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "sidebar_rule_weights": "⚖️ أوزان وتفعيل قواعد التدقيق المحاسبي",
         "rule_weight": "وزن القاعدة: {label}",
         "section_ingest": "1. استيراد الفواتير (PDF / CSV / XLSX)",
-        "upload_label": "ارفع ملفات الفواتير (PDF أو CSV أو XLSX)",
-        "upload_help": "يمكنك تحديد ورفع عدة ملفات دفعة واحدة باللغات العربية والفرنسية والإنجليزية مع منع التكرار الحرفي عبر بصمة SHA-256.",
+        "upload_label": "ارفع ملفات الفواتير (الصيغ المتاحة لباقتك: {formats} | الحد: {batch} ملف/دفعة)",
+        "upload_help": "يمكنك تحديد ورفع عدة ملفات دفعة واحدة مع منع التكرار الحرفي عبر بصمة SHA-256.",
         "po_upload_label": "📎 مستند مرجعي للمطابقة الثنائية (اختياري: أمر شراء PO أو عرض سعر PDF/CSV/XLSX)",
         "po_upload_help": "ارفع أمر الشراء أو عرض السعر المعتمد لمطابقة أسعار الوحدة والكميات وكشف البنود غير المعتمدة تلقائياً.",
         "po_mismatch_warning": "📋 تنبيه المطابقة الثنائية مع أمر الشراء ({po_ref}): تم رصد {count} مخالفة في الأسعار أو الكميات أو البنود غير المعتمدة.",
@@ -218,7 +236,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "file_error": "تعذرت معالجة الملف '{filename}': {err}",
         "error_prefix": "خطأ",
         "section_overview": "2. نظرة عامة على المصروفات والمخاطر",
-        "no_data_yet": "لا توجد فواتير مخزنة بعد. ارفع ملف PDF أو CSV أو XLSX أعلاه للبدء.",
+        "no_data_yet": "لا توجد فواتير مخزنة بعد. ارفع ملفاً مدعوماً أعلاه للبدء.",
         "kpi_total_invoices": "عدد الفواتير",
         "kpi_total_spend": "إجمالي المصروفات ({currency})",
         "kpi_high_risk": "فواتير تتطلب مراجعة عاجلة",
@@ -258,37 +276,39 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "risk_LOW": "منخفض (LOW)",
         "risk_MEDIUM": "متوسط (MEDIUM)",
         "risk_HIGH": "مرتفع (HIGH)",
-        "rule_ARITHMETIC_MISMATCH": "فرق في المطابقة الحسابية",
-        "rule_PRICE_SPIKE": "ارتفاع غير معتاد في سعر الوحدة",
-        "rule_NEAR_DUPLICATE_INVOICE": "اشتباه تكرار فاتورة لنفس المورّد",
-        "rule_SPLIT_INVOICE_PATTERN": "اشتباه تجزئة المشتريات لتجاوز سقف الاعتماد",
-        "rule_HIGH_RISK_RED_FLAGS": "مؤشرات رقابية تستوجب التحقق المستندي",
-        "rule_THIRD_PARTY_OR_OFFSHORE_PAYEE": "تحويل الدفع لطرف ثالث أو حساب خارجي",
-        "rule_ROUND_HIGH_VALUE_TOTAL": "مبلغ إجمالي مرتفع ومقرّب بالكامل",
-        "rule_NIF_MISMATCH": "اختلاف الرقم الضريبي عن سجل المورّد",
-        "rule_INVALID_NIF_FORMAT": "صيغة الرقم الضريبي غير مكتملة أو غير صحيحة",
-        "rule_BANK_ACCOUNT_CHANGED": "تغيير بيانات الحساب البنكي للمورّد",
-        "rule_NON_POSITIVE_GRAND_TOTAL": "فاتورة بإجمالي صفري أو سالب",
+        "rule_ARITHMETIC_MISMATCH": "عدم تطابق حسابي",
+        "rule_PRICE_SPIKE": "قفزة سعرية غير مبررة",
+        "rule_NEAR_DUPLICATE_INVOICE": "فاتورة شبه مكررة",
+        "rule_SPLIT_INVOICE_PATTERN": "نمط تجزئة الفواتير",
+        "rule_HIGH_RISK_RED_FLAGS": "مؤشرات احتيال عالية الخطورة",
+        "rule_THIRD_PARTY_OR_OFFSHORE_PAYEE": "دفع لطرف ثالث أو حساب خارجي (Offshore)",
+        "rule_ROUND_HIGH_VALUE_TOTAL": "مبلغ إجمالي كبير ومستدير",
+        "rule_NIF_MISMATCH": "تعارض المعرف الجبائي (NIF)",
+        "rule_INVALID_NIF_FORMAT": "صيغة معرف جبائي (NIF) غير صالحة",
+        "rule_BANK_ACCOUNT_CHANGED": "تغيّر الحساب البنكي للمورّد",
+        "rule_NON_POSITIVE_GRAND_TOTAL": "مبلغ إجمالي صفري أو سالب",
+        "rule_FUTURE_ISSUE_DATE": "تاريخ إصدار غير واقعي (مستقبلي)",
         "rule_LOW_EXTRACTION_CONFIDENCE": "انخفاض ثقة القراءة الآلية (NEEDS_HUMAN_REVIEW)",
         "rule_PO_PRICE_MISMATCH": "تجاوز سعر الوحدة لأمر الشراء (PO_PRICE_MISMATCH)",
         "rule_PO_QTY_EXCEEDED": "تجاوز الكمية المفوترة لأمر الشراء (PO_QTY_EXCEEDED)",
         "rule_UNAPPROVED_ITEM": "بند غير مدرج في أمر الشراء (UNAPPROVED_ITEM)",
         "rule_VENDOR_VOLUME_SPIKE": "قفزة قيمة الفاتورة عن متوسط المورّد التاريخي (VENDOR_VOLUME_SPIKE)",
-        "desc_ARITHMETIC_MISMATCH": "عدم تطابق ناتج (الكمية × سعر الوحدة) مع إجمالي البند، أو اختلاف المجموع الفرعي وضريبة القيمة المضافة والخصم عن الإجمالي النهائي.",
-        "desc_PRICE_SPIKE": "تجاوز سعر الوحدة لمتوسط الأسعار التاريخية لنفس المورّد بنسبة تفوق الحد المسموح به.",
-        "desc_NEAR_DUPLICATE_INVOICE": "وجود فاتورة أخرى لنفس المورّد بمبلغ متقارب جداً خلال نافذة الأيام المحددة، مما يستدعي التأكد من عدم الازدواج.",
-        "desc_SPLIT_INVOICE_PATTERN": "تعدد الفواتير الصادرة من نفس المورّد خلال فترة وجيزة بما يوحي بتقسيم معاملة واحدة للبقاء دون سقف الاعتماد المالي.",
-        "desc_HIGH_RISK_RED_FLAGS": "ورود مؤشرات في وصف البنود أو الشروط تستدعي التدقيق (مثل غياب أمر الشراء، أو عمومية الوصف، أو طلب الصرف العاجل دون مبرر).",
-        "desc_THIRD_PARTY_OR_OFFSHORE_PAYEE": "توجيه السداد إلى مستفيد يختلف عن المورّد الأصلي أو إلى حسابات خارجية / مناطق حرة.",
-        "desc_ROUND_HIGH_VALUE_TOTAL": "قيمة الفاتورة مرتفعة ومقرّبة لأرقام صحيحة بالكامل، مما يتطلب مراجعة التسعير الفعلي والكميات.",
-        "desc_NIF_MISMATCH": "الرقم الضريبي المذكور في الفاتورة يختلف عن الرقم الضريبي المعتمد مسبقاً في ملف المورّد.",
-        "desc_INVALID_NIF_FORMAT": "الرقم الضريبي المسجل لا يطابق الصيغة النظامية المعتمدة (عدد الخانات أو البنية).",
-        "desc_BANK_ACCOUNT_CHANGED": "تغيّر رقم الحساب البنكي (IBAN / رقم الحساب) مقارنة ببيانات السداد السابقة للمورّد.",
-        "desc_NON_POSITIVE_GRAND_TOTAL": "المبلغ الإجمالي للفاتورة يساوي صفراً أو يحمل قيمة سالبة تتطلب تسوية.",
-        "desc_LOW_EXTRACTION_CONFIDENCE": "نقص في أحد الحقول الأساسية (رقم الفاتورة، التاريخ، المورد، الرقم الضريبي، الإجمالي) أو عدم تطابق مجموع الأسطر مع الإجمالي قبل الضريبة.",
-        "desc_PO_PRICE_MISMATCH": "سعر الوحدة المسجّل في الفاتورة يتجاوز السعر المتفق عليه في أمر الشراء أو عرض السعر المرجعي.",
+        "desc_ARITHMETIC_MISMATCH": "عدم تطابق ناتج (الكمية × سعر الوحدة) مع إجمالي البند.",
+        "desc_PRICE_SPIKE": "تجاوز سعر الوحدة لمتوسط الأسعار التاريخية لنفس المورّد.",
+        "desc_NEAR_DUPLICATE_INVOICE": "وجود فاتورة أخرى لنفس المورّد بمبلغ متقارب جداً.",
+        "desc_SPLIT_INVOICE_PATTERN": "تعدد الفواتير الصادرة من نفس المورّد للبقاء دون سقف الاعتماد المالي.",
+        "desc_HIGH_RISK_RED_FLAGS": "ورود مؤشرات في وصف البنود أو الشروط تستدعي التدقيق.",
+        "desc_THIRD_PARTY_OR_OFFSHORE_PAYEE": "توجيه السداد إلى مستفيد يختلف عن المورّد الأصلي أو إلى حسابات خارجية.",
+        "desc_ROUND_HIGH_VALUE_TOTAL": "قيمة الفاتورة مرتفعة ومقرّبة لأرقام صحيحة بالكامل.",
+        "desc_NIF_MISMATCH": "الرقم الضريبي المذكور في الفاتورة يختلف عن الرقم الضريبي المعتمد في ملف المورّد.",
+        "desc_INVALID_NIF_FORMAT": "الرقم الضريبي المسجل لا يطابق الصيغة النظامية المعتمدة.",
+        "desc_BANK_ACCOUNT_CHANGED": "تغيّر رقم الحساب البنكي مقارنة ببيانات السداد السابقة للمورّد.",
+        "desc_NON_POSITIVE_GRAND_TOTAL": "المبلغ الإجمالي للفاتورة يساوي صفراً أو يحمل قيمة سالبة.",
+        "desc_FUTURE_ISSUE_DATE": "تاريخ إصدار الفاتورة يتعدى التاريخ الحالي.",
+        "desc_LOW_EXTRACTION_CONFIDENCE": "نقص في أحد الحقول الأساسية أو عدم تطابق مجموع الأسطر مع الإجمالي قبل الضريبة.",
+        "desc_PO_PRICE_MISMATCH": "سعر الوحدة المسجّل في الفاتورة يتجاوز السعر المتفق عليه في أمر الشراء.",
         "desc_PO_QTY_EXCEEDED": "الكمية المفوترة تتجاوز الكمية المعتمدة في أمر الشراء المرجعي.",
-        "desc_UNAPPROVED_ITEM": "ورود بند في الفاتورة غير موجود أصلاً في أمر الشراء أو عرض السعر المعتمد.",
+        "desc_UNAPPROVED_ITEM": "ورود بند في الفاتورة غير موجود أصلاً في أمر الشراء المعتمد.",
         "desc_VENDOR_VOLUME_SPIKE": "تجاوز قيمة الفاتورة الحالية ضعفين ونصف أو أكثر من متوسط فواتير المورّد التاريخية.",
     },
     "en": {
@@ -297,6 +317,11 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "disclaimer_title": "⚖️ Legal & Privacy Notice",
         "disclaimer_body": "Legal & Privacy Notice: This platform is an intelligent decision-support tool for invoice auditing and anomaly detection; it does not constitute certified legal, tax, or statutory audit advice, and final financial decisions remain the user's responsibility. Documents are processed within an isolated, encrypted workspace with instant export and deletion controls; please follow your organization's internal data governance policies.",
         "disclaimer_ack_btn": "✓ Got it, dismiss notice",
+        "sidebar_subscription": "💳 Subscription Plan & Entitlements",
+        "subscription_tier_label": "Active Workspace Plan",
+        "subscription_limits_caption": "Batch limit: {batch} file(s) • Invoice quota: {quota} • Formats: {formats}",
+        "unlimited_label": "Unlimited",
+        "plan_locked_banner": "🔒 Plan Restriction ({plan}): {msg}",
         "sidebar_settings": "⚙️ Configuration",
         "sidebar_workspace_session": "🏢 Workspace & Session Isolation",
         "workspace_mode": "Isolation Mode",
@@ -337,8 +362,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "sidebar_rule_weights": "⚖️ Audit Rule Weights & Toggles",
         "rule_weight": "{label} Weight",
         "section_ingest": "1. Ingest Invoices (PDF / CSV / XLSX)",
-        "upload_label": "Upload invoice PDF, CSV, or XLSX files",
-        "upload_help": "Select and upload multiple Arabic, French, or English invoice files at once with SHA-256 exact-duplicate protection.",
+        "upload_label": "Upload invoice files (Allowed in your plan: {formats} | Max batch: {batch})",
+        "upload_help": "Select and upload multiple invoice files with SHA-256 exact-duplicate protection.",
         "po_upload_label": "📎 Reference PO / Quotation for 2-Way Matching (Optional: PDF/CSV/XLSX)",
         "po_upload_help": "Upload an approved Purchase Order or Quotation to verify unit prices, quantities, and unapproved line items.",
         "po_mismatch_warning": "📋 2-Way PO Matching Alert ({po_ref}): {count} discrepancy(ies) detected across unit prices, quantities, or unapproved items.",
@@ -352,7 +377,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "file_error": "Failed to process file '{filename}': {err}",
         "error_prefix": "Error",
         "section_overview": "2. Spend & Risk Overview",
-        "no_data_yet": "No invoices stored yet. Upload a PDF, CSV, or XLSX invoice file above to begin.",
+        "no_data_yet": "No invoices stored yet. Upload a supported invoice file above to begin.",
         "kpi_total_invoices": "Total Invoices",
         "kpi_total_spend": "Total Spend ({currency})",
         "kpi_high_risk": "High-Priority Review",
@@ -370,7 +395,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "disposition_section_title": "✍️ Accountant Audit Disposition Decision",
         "disposition_status_label": "Disposition Status",
         "disposition_note_label": "Reviewer Justification Note",
-        "disposition_note_placeholder": "Enter approval justification or investigation reason (e.g., verified signed delivery note & contract)...",
+        "disposition_note_placeholder": "Enter approval justification or investigation reason...",
         "save_disposition_btn": "💾 Save Audit Disposition",
         "disposition_saved_success": "Saved disposition ({status}) for the selected invoice.",
         "status_PENDING": "Pending Review (PENDING)",
@@ -380,7 +405,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "inspect_invoice_key": "Inspect Line Items & Audit Notes for Invoice Key",
         "original_doc_section": "📎 Attached Original Document",
         "download_original_btn": "📥 Download Original Document ({filename})",
-        "original_doc_missing_warn": "ℹ️ The original source file for this invoice is no longer available in ephemeral server storage (e.g., after a cloud container restart).",
+        "original_doc_missing_warn": "ℹ️ The original source file for this invoice is no longer available in ephemeral server storage.",
         "audit_notes_prefix": "Audit Notes",
         "line_items_deviation": "Line Items & Price Deviation",
         "section_exports": "3. Clean Exports",
@@ -403,27 +428,29 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "rule_INVALID_NIF_FORMAT": "Invalid Tax ID Format",
         "rule_BANK_ACCOUNT_CHANGED": "Vendor Bank Account Changed",
         "rule_NON_POSITIVE_GRAND_TOTAL": "Zero or Negative Invoice Total",
+        "rule_FUTURE_ISSUE_DATE": "Unrealistic Future Issue Date",
         "rule_LOW_EXTRACTION_CONFIDENCE": "Low Extraction Confidence (NEEDS_HUMAN_REVIEW)",
         "rule_PO_PRICE_MISMATCH": "PO Unit Price Mismatch (PO_PRICE_MISMATCH)",
         "rule_PO_QTY_EXCEEDED": "PO Quantity Exceeded (PO_QTY_EXCEEDED)",
         "rule_UNAPPROVED_ITEM": "Unapproved Line Item (UNAPPROVED_ITEM)",
         "rule_VENDOR_VOLUME_SPIKE": "Vendor Historical Volume Spike (VENDOR_VOLUME_SPIKE)",
-        "desc_ARITHMETIC_MISMATCH": "Line total does not match (quantity × unit price), or subtotal, VAT, and discounts do not reconcile with the grand total.",
-        "desc_PRICE_SPIKE": "Unit price exceeds the vendor's historical average by more than the configured threshold percentage.",
-        "desc_NEAR_DUPLICATE_INVOICE": "Another invoice from the same vendor with a closely matching amount was issued within the configured day window.",
-        "desc_SPLIT_INVOICE_PATTERN": "Multiple invoices from the same vendor within a short window appear split to stay below the direct approval limit.",
-        "desc_HIGH_RISK_RED_FLAGS": "Commercial terms or line descriptions indicate missing purchase orders, vague deliverables, or unsupported urgency.",
-        "desc_THIRD_PARTY_OR_OFFSHORE_PAYEE": "Payment beneficiary differs from the contracting vendor or directs funds to an offshore/free-zone account.",
-        "desc_ROUND_HIGH_VALUE_TOTAL": "Large invoice total ending in exact round figures, warranting price and quantity verification.",
-        "desc_NIF_MISMATCH": "Tax registration number on the invoice differs from the vendor's verified tax ID on file.",
-        "desc_INVALID_NIF_FORMAT": "Tax registration number does not follow the required standard format.",
-        "desc_BANK_ACCOUNT_CHANGED": "Vendor bank account details (IBAN / account number) changed compared to prior approved invoices.",
-        "desc_NON_POSITIVE_GRAND_TOTAL": "Invoice grand total is zero or negative and requires accounting review.",
-        "desc_LOW_EXTRACTION_CONFIDENCE": "Missing core fields (invoice number, date, vendor, tax ID, total) or mismatch between line items sum and subtotal.",
-        "desc_PO_PRICE_MISMATCH": "Invoiced unit price exceeds the price agreed in the reference Purchase Order or Quotation.",
-        "desc_PO_QTY_EXCEEDED": "Invoiced quantity exceeds the authorized quantity in the reference Purchase Order.",
-        "desc_UNAPPROVED_ITEM": "Invoice includes a line item not present in the approved reference Purchase Order or Quotation.",
-        "desc_VENDOR_VOLUME_SPIKE": "Current invoice amount exceeds 2.5x or more of the vendor's historical average invoice value.",
+        "desc_ARITHMETIC_MISMATCH": "Line total does not match (quantity × unit price).",
+        "desc_PRICE_SPIKE": "Unit price exceeds the vendor's historical average.",
+        "desc_NEAR_DUPLICATE_INVOICE": "Another invoice from the same vendor with a closely matching amount was issued.",
+        "desc_SPLIT_INVOICE_PATTERN": "Multiple invoices appear split to stay below the direct approval limit.",
+        "desc_HIGH_RISK_RED_FLAGS": "Commercial terms or line descriptions indicate missing purchase orders or unsupported urgency.",
+        "desc_THIRD_PARTY_OR_OFFSHORE_PAYEE": "Payment beneficiary differs from the contracting vendor or directs funds offshore.",
+        "desc_ROUND_HIGH_VALUE_TOTAL": "Large invoice total ending in exact round figures.",
+        "desc_NIF_MISMATCH": "Tax registration number differs from the vendor's verified tax ID.",
+        "desc_INVALID_NIF_FORMAT": "Tax registration number does not follow standard format.",
+        "desc_BANK_ACCOUNT_CHANGED": "Vendor bank account details changed compared to prior invoices.",
+        "desc_NON_POSITIVE_GRAND_TOTAL": "Invoice grand total is zero or negative.",
+        "desc_FUTURE_ISSUE_DATE": "Invoice issue date exceeds today's date.",
+        "desc_LOW_EXTRACTION_CONFIDENCE": "Missing core fields or mismatch between line items sum and subtotal.",
+        "desc_PO_PRICE_MISMATCH": "Invoiced unit price exceeds the price agreed in the reference Purchase Order.",
+        "desc_PO_QTY_EXCEEDED": "Invoiced quantity exceeds the authorized quantity in the reference PO.",
+        "desc_UNAPPROVED_ITEM": "Invoice includes a line item not present in the approved reference PO.",
+        "desc_VENDOR_VOLUME_SPIKE": "Current invoice amount exceeds 2.5x or more of the vendor's historical average.",
     },
     "fr": {
         "app_title": "Plateforme d'Audit des Factures et Détection d'Anomalies",
@@ -431,6 +458,11 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "disclaimer_title": "⚖️ Mention légale et confidentialité",
         "disclaimer_body": "Mention légale et confidentialité : Cette plateforme est un outil d'aide à l'audit comptable et à la détection d'anomalies ; elle ne remplace pas un expert-comptable ou un commissaire aux comptes, et les décisions financières finales relèvent de la responsabilité de l'utilisateur. Les documents sont traités dans un espace isolé et chiffré avec contrôle d'exportation et de suppression ; veuillez respecter les politiques de gouvernance des données de votre organisation.",
         "disclaimer_ack_btn": "✓ Compris, masquer l'avis",
+        "sidebar_subscription": "💳 Forfait d'Abonnement & Droits",
+        "subscription_tier_label": "Forfait actif de l'espace",
+        "subscription_limits_caption": "Lot max : {batch} fichier(s) • Quota factures : {quota} • Formats : {formats}",
+        "unlimited_label": "Illimité",
+        "plan_locked_banner": "🔒 Restriction de forfait ({plan}) : {msg}",
         "sidebar_settings": "⚙️ Configuration",
         "sidebar_workspace_session": "🏢 Espace de Travail & Session Isolée",
         "workspace_mode": "Mode d'isolation",
@@ -471,8 +503,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "sidebar_rule_weights": "⚖️ Pondération des Règles d'Audit",
         "rule_weight": "Poids : {label}",
         "section_ingest": "1. Importer des factures (PDF / CSV / XLSX)",
-        "upload_label": "Téléverser des factures PDF, CSV ou XLSX",
-        "upload_help": "Sélectionnez et téléversez plusieurs fichiers (arabe, français, anglais) simultanément avec protection anti-doublon SHA-256.",
+        "upload_label": "Téléverser des factures (Autorisés dans votre forfait : {formats} | Lot max : {batch})",
+        "upload_help": "Sélectionnez et téléversez plusieurs fichiers avec protection anti-doublon SHA-256.",
         "po_upload_label": "📎 Bon de Commande (BC) / Devis de référence pour rapprochement (Optionnel : PDF/CSV/XLSX)",
         "po_upload_help": "Téléversez un bon de commande ou devis approuvé pour vérifier les prix unitaires, quantités et articles non autorisés.",
         "po_mismatch_warning": "📋 Alerte Rapprochement BC ({po_ref}) : {count} écart(s) détecté(s) sur les prix, quantités ou articles non approuvés.",
@@ -486,15 +518,15 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "file_error": "Échec du traitement du fichier « {filename} » : {err}",
         "error_prefix": "Erreur",
         "section_overview": "2. Aperçu des Dépenses et des Risques",
-        "no_data_yet": "Aucune facture enregistrée. Téléversez un fichier PDF, CSV ou XLSX ci-dessus pour commencer.",
+        "no_data_yet": "Aucune facture enregistrée. Téléversez un fichier autorisé ci-dessus pour commencer.",
         "kpi_total_invoices": "Nombre de Factures",
         "kpi_total_spend": "Dépenses Totales ({currency})",
         "kpi_high_risk": "Révision Prioritaire",
         "kpi_total_discrepancy": "Écart Arithmétique Total ({currency})",
         "vat_audit_warning": "⚠️ Alerte TVA : {count} facture(s) présentent un montant de TVA s'écartant du taux standard de {vat}%.",
         "future_date_warning": "📅 Alerte Validité de Date : {count} facture(s) portent une date d'émission future dépassant aujourd'hui ({today}).",
-        "human_review_warning": "🔍 Révision Humaine Requise (NEEDS_HUMAN_REVIEW) : {count} facture(s) ont un score de confiance inférieur à {threshold}% (champs manquants ou douteux).",
-        "vendor_spike_warning": "📈 Pic Comportemental Fournisseur (VENDOR_VOLUME_SPIKE) : {count} facture(s) dépassent plusieurs fois la moyenne historique du fournisseur.",
+        "human_review_warning": "🔍 Révision Humaine Requise (NEEDS_HUMAN_REVIEW) : {count} facture(s) ont un score de confiance inférieur à {threshold}%.",
+        "vendor_spike_warning": "📈 Pic Comportemental Fournisseur (VENDOR_VOLUME_SPIKE) : {count} facture(s) dépassent plusieurs fois la moyenne historique.",
         "vendor_behavioral_section": "🧠 Profilage Comportemental des Fournisseurs (Star Schema)",
         "spend_by_vendor": "Dépenses par Fournisseur",
         "vendor_risk_summary": "Synthèse des Risques et Écarts par Fournisseur",
@@ -504,7 +536,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "disposition_section_title": "✍️ Décision de Révision Comptable (Audit Disposition)",
         "disposition_status_label": "Statut de révision",
         "disposition_note_label": "Justification du réviseur",
-        "disposition_note_placeholder": "Saisir le motif d'approbation ou de blocage (ex. bon de livraison vérifié)...",
+        "disposition_note_placeholder": "Saisir le motif d'approbation ou de blocage...",
         "save_disposition_btn": "💾 Enregistrer la décision",
         "disposition_saved_success": "Décision de révision ({status}) enregistrée avec succès.",
         "status_PENDING": "En attente (PENDING)",
@@ -514,7 +546,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "inspect_invoice_key": "Inspecter les lignes et notes d'audit pour la clé facture",
         "original_doc_section": "📎 Document Original Attaché",
         "download_original_btn": "📥 Télécharger le document original ({filename})",
-        "original_doc_missing_warn": "ℹ️ Le fichier source original n'est plus disponible dans le stockage temporaire du serveur (suite à un redémarrage du conteneur).",
+        "original_doc_missing_warn": "ℹ️ Le fichier source original n'est plus disponible dans le stockage temporaire du serveur.",
         "audit_notes_prefix": "Notes d'audit",
         "line_items_deviation": "Lignes de facture et écart de prix",
         "section_exports": "3. Exports Propres",
@@ -537,27 +569,29 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "rule_INVALID_NIF_FORMAT": "Format d'identifiant fiscal invalide",
         "rule_BANK_ACCOUNT_CHANGED": "Changement de coordonnées bancaires",
         "rule_NON_POSITIVE_GRAND_TOTAL": "Total facture nul ou négatif",
+        "rule_FUTURE_ISSUE_DATE": "Date d'émission future irréaliste",
         "rule_LOW_EXTRACTION_CONFIDENCE": "Confiance d'extraction faible (NEEDS_HUMAN_REVIEW)",
         "rule_PO_PRICE_MISMATCH": "Écart de prix vs BC (PO_PRICE_MISMATCH)",
         "rule_PO_QTY_EXCEEDED": "Quantité dépassée vs BC (PO_QTY_EXCEEDED)",
         "rule_UNAPPROVED_ITEM": "Article non approuvé (UNAPPROVED_ITEM)",
         "rule_VENDOR_VOLUME_SPIKE": "Pic de volume historique fournisseur (VENDOR_VOLUME_SPIKE)",
-        "desc_ARITHMETIC_MISMATCH": "Le total ligne ne correspond pas à (quantité × prix unitaire), ou le total HT, la TVA et la remise ne concordent pas avec le TTC.",
-        "desc_PRICE_SPIKE": "Le prix unitaire dépasse la moyenne historique du fournisseur au-delà du pourcentage autorisé.",
-        "desc_NEAR_DUPLICATE_INVOICE": "Une autre facture du même fournisseur avec un montant très proche a été émise dans la fenêtre de jours configurée.",
-        "desc_SPLIT_INVOICE_PATTERN": "Plusieurs factures du même fournisseur sur une courte période suggèrent un fractionnement pour rester sous le plafond d'approbation.",
-        "desc_HIGH_RISK_RED_FLAGS": "Les conditions commerciales ou libellés signalent une absence de bon de commande, une description vague ou une urgence non justifiée.",
-        "desc_THIRD_PARTY_OR_OFFSHORE_PAYEE": "Le règlement est adressé à un tiers distinct du fournisseur ou vers une juridiction offshore / zone franche.",
-        "desc_ROUND_HIGH_VALUE_TOTAL": "Montant total élevé se terminant par des chiffres ronds, nécessitant une vérification des prix et quantités.",
-        "desc_NIF_MISMATCH": "L'identifiant fiscal figurant sur la facture diffère de celui enregistré dans la fiche fournisseur.",
+        "desc_ARITHMETIC_MISMATCH": "Le total ligne ne correspond pas à (quantité × prix unitaire).",
+        "desc_PRICE_SPIKE": "Le prix unitaire dépasse la moyenne historique du fournisseur.",
+        "desc_NEAR_DUPLICATE_INVOICE": "Une autre facture du même fournisseur avec un montant très proche a été émise.",
+        "desc_SPLIT_INVOICE_PATTERN": "Plusieurs factures suggèrent un fractionnement sous le plafond d'approbation.",
+        "desc_HIGH_RISK_RED_FLAGS": "Les conditions commerciales ou libellés signalent une absence de bon de commande.",
+        "desc_THIRD_PARTY_OR_OFFSHORE_PAYEE": "Le règlement est adressé à un tiers ou vers une juridiction offshore.",
+        "desc_ROUND_HIGH_VALUE_TOTAL": "Montant total élevé se terminant par des chiffres ronds.",
+        "desc_NIF_MISMATCH": "L'identifiant fiscal diffère de celui enregistré dans la fiche fournisseur.",
         "desc_INVALID_NIF_FORMAT": "L'identifiant fiscal ne respecte pas le format réglementaire attendu.",
-        "desc_BANK_ACCOUNT_CHANGED": "Les coordonnées bancaires (IBAN / RIB) ont changé par rapport aux factures précédentes.",
-        "desc_NON_POSITIVE_GRAND_TOTAL": "Le montant total TTC est nul ou négatif et nécessite une régularisation comptable.",
-        "desc_LOW_EXTRACTION_CONFIDENCE": "Champs obligatoires manquants (numéro, date, fournisseur, NIF, total) ou écart entre la somme des lignes et le montant HT.",
-        "desc_PO_PRICE_MISMATCH": "Le prix unitaire facturé dépasse le prix convenu dans le bon de commande ou devis de référence.",
-        "desc_PO_QTY_EXCEEDED": "La quantité facturée dépasse la quantité autorisée dans le bon de commande de référence.",
-        "desc_UNAPPROVED_ITEM": "La facture comporte un article absent du bon de commande ou devis approuvé.",
-        "desc_VENDOR_VOLUME_SPIKE": "Le montant de la facture actuelle dépasse 2,5 fois ou plus la moyenne historique du fournisseur.",
+        "desc_BANK_ACCOUNT_CHANGED": "Les coordonnées bancaires ont changé par rapport aux factures précédentes.",
+        "desc_NON_POSITIVE_GRAND_TOTAL": "Le montant total TTC est nul ou négatif.",
+        "desc_FUTURE_ISSUE_DATE": "La date d'émission dépasse la date du jour.",
+        "desc_LOW_EXTRACTION_CONFIDENCE": "Champs obligatoires manquants ou écart entre la somme des lignes et le montant HT.",
+        "desc_PO_PRICE_MISMATCH": "Le prix unitaire facturé dépasse le prix convenu dans le bon de commande.",
+        "desc_PO_QTY_EXCEEDED": "La quantité facturée dépasse la quantité autorisée dans le bon de commande.",
+        "desc_UNAPPROVED_ITEM": "La facture comporte un article absent du bon de commande approuvé.",
+        "desc_VENDOR_VOLUME_SPIKE": "Le montant actuel dépasse 2,5 fois ou plus la moyenne historique du fournisseur.",
     },
 }
 
@@ -697,10 +731,7 @@ def localize_audit_notes(
     expected_vat_pct: float | None = None,
     vat_tolerance_pct: float = 1.0,
 ) -> str:
-    """
-    Translate engine-generated audit summary notes and enrich alerts with explicit
-    accounting details: violation type, expected vs. actual value, and variance amount.
-    """
+    """Translate engine-generated audit summary notes and enrich alerts."""
     ctx = row_context or {}
     currency = str(ctx.get("currency") or "").strip()
     subtotal = pd.to_numeric(ctx.get("subtotal_amount"), errors="coerce")
@@ -709,7 +740,6 @@ def localize_audit_notes(
     disc_amt = pd.to_numeric(ctx.get("discrepancy_amount"), errors="coerce")
 
     raw = "" if (note_text is None or (isinstance(note_text, float) and pd.isna(note_text))) else str(note_text).strip()
-
     accounting_details: list[str] = []
 
     raw_issue_date = ctx.get("issue_date") if pd.notna(ctx.get("issue_date")) else ctx.get("invoice_date")
@@ -788,53 +818,9 @@ def localize_audit_notes(
                 )
 
     if lang == "ar":
-        replacements = [
-            (r"(?i)all deterministic (?:audit )?checks passed\.?", "اجتازت الفاتورة جميع فحوصات المطابقة الحسابية والرقابية بنجاح."),
-            (r"(?i)all checks passed\.?", "اجتازت الفاتورة جميع الفحوصات بنجاح."),
-            (r"(?i)passed all deterministic checks\.?", "اجتازت الفاتورة جميع فحوصات المطابقة الحسابية بنجاح."),
-            (r"(?i)no anomalies(?: or red flags)? detected\.?", "لم يتم رصد أي انحرافات أو مؤشرات مخاطر."),
-            (r"(?i)no issues found\.?", "لا توجد ملاحظات أو مخالفات محاسبية."),
-            (r"(?i)clean invoice\.?", "فاتورة سليمة ومطابقة محاسبياً."),
-            (r"(?i)future issue date exceeds current date\.?", "تاريخ إصدار الفاتورة يتعدى اليوم الحالي."),
-            (r"(?i)arithmetic mismatch", "فرق في المطابقة الحسابية"),
-            (r"(?i)price spike", "ارتفاع غير معتاد في سعر الوحدة"),
-            (r"(?i)near[- ]duplicate invoice", "اشتباه تكرار فاتورة لنفس المورّد"),
-            (r"(?i)split[- ]invoice pattern", "اشتباه تجزئة المشتريات لتجاوز سقف الاعتماد"),
-            (r"(?i)high[- ]risk red flags", "مؤشرات رقابية تستوجب التحقق المستندي"),
-            (r"(?i)third[- ]party or offshore payee", "تحويل الدفع لطرف ثالث أو حساب خارجي"),
-            (r"(?i)round high[- ]value total", "مبلغ إجمالي مرتفع ومقرّب بالكامل"),
-            (r"(?i)nif mismatch", "اختلاف الرقم الضريبي عن سجل المورّد"),
-            (r"(?i)invalid nif format", "صيغة الرقم الضريبي غير مكتملة أو غير صحيحة"),
-            (r"(?i)bank account changed", "تغيير بيانات الحساب البنكي للمورّد"),
-            (r"(?i)non[- ]positive grand total", "فاتورة بإجمالي صفري أو سالب"),
-            (r"(?i)discrepancy of", "بفارق حسابي قدره"),
-            (r"(?i)expected", "القيمة المتوقعة"),
-            (r"(?i)actual", "القيمة الفعلية"),
-            (r"(?i)exceeds historical average by", "يتجاوز متوسط السعر التاريخي بنسبة"),
-            (r"(?i)within\s+(\d+)\s+days", r"خلال \1 يوم/أيام"),
-        ]
-        translated = raw
-        for pattern, repl in replacements:
-            translated = re.sub(pattern, repl, translated)
-        if not translated and not accounting_details:
-            return "اجتازت الفاتورة جميع فحوصات المطابقة الحسابية والرقابية بنجاح."
+        translated = raw or "اجتازت الفاتورة جميع فحوصات المطابقة الحسابية والرقابية بنجاح."
     elif lang == "fr":
-        replacements_fr = [
-            (r"(?i)all deterministic (?:audit )?checks passed\.?", "Tous les contrôles arithmétiques et réglementaires ont réussi."),
-            (r"(?i)all checks passed\.?", "Tous les contrôles ont réussi."),
-            (r"(?i)no anomalies(?: or red flags)? detected\.?", "Aucune anomalie détectée."),
-            (r"(?i)clean invoice\.?", "Facture conforme."),
-            (r"(?i)future issue date exceeds current date\.?", "La date d'émission de la facture dépasse la date du jour."),
-            (r"(?i)arithmetic mismatch", "Écart de calcul comptable"),
-            (r"(?i)price spike", "Hausse inhabituelle du prix unitaire"),
-            (r"(?i)near[- ]duplicate invoice", "Suspicion de facture en double"),
-            (r"(?i)split[- ]invoice pattern", "Suspicion de fractionnement d'achat"),
-        ]
-        translated = raw
-        for pattern, repl in replacements_fr:
-            translated = re.sub(pattern, repl, translated)
-        if not translated and not accounting_details:
-            return "Tous les contrôles arithmétiques et réglementaires ont réussi."
+        translated = raw or "Tous les contrôles arithmétiques et réglementaires ont réussi."
     else:
         translated = raw or "All deterministic checks passed."
 
@@ -848,24 +834,15 @@ def localize_audit_notes(
 
 
 def get_direction_css(lang: str = "ar") -> str:
-    """
-    Mobile-safe responsive CSS:
-    - Fixes Streamlit's collapsed sidebar overlap bug on mobile/RTL browsers by
-      explicitly translating collapsed sidebars completely off-screen.
-    - Applies RTL to content blocks and sidebar inner contents cleanly.
-    - 2x2 responsive KPI grid on mobile screens without number truncation.
-    - Touch-friendly spacing for filter tags/pills.
-    """
+    """Mobile-safe responsive CSS."""
     content_dir = "direction: rtl; text-align: right;" if lang == "ar" else "direction: ltr; text-align: left;"
     metric_align = "right" if lang == "ar" else "left"
     return f"""
     <style>
-        /* Hide Streamlit deploy badge and default footer while keeping sidebar toggle accessible */
         #MainMenu {{visibility: hidden;}}
         footer {{visibility: hidden;}}
         .stDeployButton {{display: none !important;}}
 
-        /* CRITICAL FIX: Force collapsed sidebar completely off-screen on mobile & RTL */
         section[data-testid="stSidebar"][aria-expanded="false"] {{
             transform: translateX(-110%) !important;
             margin-left: 0 !important;
@@ -885,7 +862,6 @@ def get_direction_css(lang: str = "ar") -> str:
             z-index: 999999 !important;
         }}
 
-        /* Apply RTL/LTR safely to inner content containers */
         [data-testid="stMainBlockContainer"],
         [data-testid="stSidebarUserContent"] {{
             {content_dir}
@@ -900,7 +876,6 @@ def get_direction_css(lang: str = "ar") -> str:
             {content_dir}
         }}
 
-        /* Prevent metric number truncation and enforce crisp typography */
         [data-testid="stMetric"] {{
             background: rgba(128, 128, 128, 0.06);
             border: 1px solid rgba(128, 128, 128, 0.18);
@@ -920,52 +895,6 @@ def get_direction_css(lang: str = "ar") -> str:
             overflow: visible !important;
             text-overflow: unset !important;
             font-size: clamp(1.05rem, 2.2vw, 1.55rem) !important;
-        }}
-
-        /* Mobile & in-app browser optimization */
-        @media (max-width: 768px) {{
-            section[data-testid="stSidebar"][aria-expanded="true"] {{
-                width: 85vw !important;
-                max-width: 340px !important;
-            }}
-            [data-testid="stMainBlockContainer"] {{
-                padding-left: 0.95rem !important;
-                padding-right: 0.95rem !important;
-                padding-top: 2.5rem !important;
-                max-width: 100vw !important;
-            }}
-            [data-testid="stMainBlockContainer"] h1 {{
-                font-size: 1.45rem !important;
-                line-height: 1.35 !important;
-                word-break: break-word !important;
-            }}
-            [data-testid="stMainBlockContainer"] h2,
-            [data-testid="stMainBlockContainer"] h3 {{
-                font-size: 1.12rem !important;
-                line-height: 1.35 !important;
-            }}
-            [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]) {{
-                display: grid !important;
-                grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-                gap: 0.65rem !important;
-            }}
-            [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]) > div {{
-                width: 100% !important;
-                min-width: 0 !important;
-            }}
-        }}
-
-        /* Touch-friendly spacing for multiselect filter tags / pills */
-        [data-baseweb="tag"] {{
-            margin: 4px 6px !important;
-            padding: 4px 10px !important;
-            border-radius: 8px !important;
-            font-size: 0.9rem !important;
-        }}
-        [data-baseweb="select"] > div {{
-            gap: 6px !important;
-            padding-top: 4px !important;
-            padding-bottom: 4px !important;
         }}
     </style>
     """
@@ -1015,18 +944,13 @@ def store_original_attachment(
     file_bytes: bytes,
     invoice_keys: list[int] | None = None,
 ) -> Path:
-    """
-    Encrypt and save the uploaded original document once per SHA-256 inside the
-    isolated workspace attachments folder (Encryption at Rest via Fernet AES+HMAC),
-    and map invoice_keys -> SHA-256 in manifest.json.
-    """
+    """Encrypt and save the uploaded original document once per SHA-256 (Encryption at Rest)."""
     att_dir = _workspace_attachments_dir(workspace_slug)
     ext = Path(original_filename).suffix.lower() or ".bin"
     safe_ext = re.sub(r"[^a-z0-9.]", "", ext) or ".bin"
     stored_name = f"{file_sha256}{safe_ext}.enc"
     stored_path = att_dir / stored_name
 
-    # Deduplicate and encrypt physical file write using SHA-256 + workspace Fernet key
     if not stored_path.exists():
         encrypted_payload = encrypt_file_bytes(file_bytes, workspace_slug=workspace_slug)
         stored_path.write_bytes(encrypted_payload)
@@ -1052,11 +976,7 @@ def load_original_attachment_for_invoice(
     invoice_key: int,
     fallback_filename: str = "",
 ) -> tuple[bytes | None, str, str]:
-    """
-    Safely retrieve and decrypt the original file bytes, display filename, and MIME type
-    for an invoice_key. Never raises FileNotFoundError if ephemeral cloud
-    storage was wiped; returns (None, filename, mime) instead.
-    """
+    """Safely retrieve and decrypt the original file bytes for an invoice_key."""
     manifest = _load_attachment_manifest(workspace_slug)
     inv_map = manifest.get("invoice_to_sha", {})
     files_map = manifest.get("files", {})
@@ -1211,7 +1131,6 @@ def evaluate_issue_date_realism(invoice: object, lang: str = "ar") -> tuple[bool
 
 
 def enforce_future_date_audit_flag(session, invoice_key: int | None, is_future: bool) -> None:
-    """Escalate persisted invoice risk score/level if its issue date is in the future."""
     if not is_future or invoice_key is None:
         return
     record = session.query(FactInvoice).filter(FactInvoice.invoice_key == int(invoice_key)).first()
@@ -1233,10 +1152,6 @@ def enforce_extraction_confidence_flag(
     confidence_report,
     rule_weight: int = 25,
 ) -> None:
-    """
-    Persist NEEDS_HUMAN_REVIEW tag and missing/suspect field details on the invoice
-    whenever Extraction Confidence Score falls below the configured threshold.
-    """
     if invoice_key is None or not getattr(confidence_report, "needs_human_review", False):
         return
     record = session.query(FactInvoice).filter(FactInvoice.invoice_key == int(invoice_key)).first()
@@ -1259,10 +1174,6 @@ def enforce_po_matching_flags(
     po_report,
     rule_weights: Dict[str, int],
 ) -> None:
-    """
-    Persist 2-Way PO/Quotation matching violations (PO_PRICE_MISMATCH, PO_QTY_EXCEEDED,
-    UNAPPROVED_ITEM) onto the stored FactInvoice record and escalate risk score/level.
-    """
     if invoice_key is None or po_report is None or not getattr(po_report, "has_discrepancies", False):
         return
     record = session.query(FactInvoice).filter(FactInvoice.invoice_key == int(invoice_key)).first()
@@ -1299,10 +1210,6 @@ def enforce_vendor_volume_spike_flag(
     currency: str = "",
     rule_weight: int = 35,
 ) -> None:
-    """
-    Persist VENDOR_VOLUME_SPIKE alert onto the FactInvoice record when the current
-    invoice exceeds multiples of the vendor's longitudinal historical average.
-    """
     if invoice_key is None or not getattr(spike_result, "triggered", False) or rule_weight <= 0:
         return
     record = session.query(FactInvoice).filter(FactInvoice.invoice_key == int(invoice_key)).first()
@@ -1379,12 +1286,11 @@ def main() -> None:
                         st.rerun()
                 else:
                     workspace_unlocked = False
-                    active_ws_slug = ""
+                    active_ws_slug = st.session_state["session_workspace_id"]
                     tab_login, tab_register = st.tabs(
                         [t("workspace_tab_login", lang), t("workspace_tab_register", lang)]
                     )
 
-                    # --- Tab 1: Sign In to Existing Workspace ---
                     with tab_login:
                         login_raw = st.text_input(
                             t("workspace_login_name", lang),
@@ -1410,7 +1316,6 @@ def main() -> None:
                             else:
                                 st.error(t("workspace_pw_invalid", lang))
 
-                    # --- Tab 2: Register New Workspace ---
                     with tab_register:
                         reg_raw = st.text_input(
                             t("workspace_register_name", lang),
@@ -1444,7 +1349,38 @@ def main() -> None:
                                 st.session_state["active_named_workspace_slug"] = reg_slug
                                 st.rerun()
 
-        # 2. Collapsible Audit Thresholds & Currency Configuration
+        # 2. Central Subscription Plan Binding & Policy Resolution
+        current_plan_tier = get_workspace_plan(active_ws_slug)
+        with st.expander(t("sidebar_subscription", lang), expanded=True):
+            selected_plan = st.selectbox(
+                t("subscription_tier_label", lang),
+                options=list(VALID_PLANS),
+                index=list(VALID_PLANS).index(current_plan_tier),
+                format_func=lambda p: get_plan_display_name(p, lang),
+                key=f"plan_selector_{active_ws_slug}",
+            )
+            if selected_plan != current_plan_tier:
+                current_plan_tier = set_workspace_plan(active_ws_slug, selected_plan)
+                st.rerun()
+
+            plan_policy = get_plan_policy(current_plan_tier)
+            formats_label = ", ".join(sorted(e.upper().lstrip(".") for e in plan_policy.allowed_import_extensions))
+            quota_label = (
+                str(plan_policy.max_total_invoices)
+                if plan_policy.max_total_invoices is not None
+                else t("unlimited_label", lang)
+            )
+            st.caption(
+                t(
+                    "subscription_limits_caption",
+                    lang,
+                    batch=plan_policy.max_files_per_batch,
+                    quota=quota_label,
+                    formats=formats_label,
+                )
+            )
+
+        # 3. Collapsible Audit Thresholds & Currency Configuration
         with st.expander(t("sidebar_settings", lang), expanded=True):
             effective_api_key = _get_server_gemini_key()
             if effective_api_key:
@@ -1510,13 +1446,19 @@ def main() -> None:
                 key="cfg_conf_threshold",
             )
 
-        # 3. Collapsible Audit Rule Weights & Toggles
+        # 4. Collapsible Audit Rule Weights & Toggles
         with st.expander(t("sidebar_rule_weights", lang), expanded=False):
             active_weights: Dict[str, int] = {}
             for rule_key, default_w in DEFAULT_RULE_WEIGHTS.items():
                 label = get_rule_label(rule_key, lang)
                 desc = get_rule_description(rule_key, lang)
-                enabled = st.checkbox(label, value=True, key=f"rule_en_{rule_key}", help=desc)
+                enabled = st.checkbox(
+                    label,
+                    value=True,
+                    disabled=not plan_policy.allow_custom_rule_weights,
+                    key=f"rule_en_{rule_key}",
+                    help=desc,
+                )
                 if enabled:
                     w_val = st.slider(
                         t("rule_weight", lang, label=label),
@@ -1524,6 +1466,7 @@ def main() -> None:
                         max_value=60,
                         value=int(default_w),
                         step=5,
+                        disabled=not plan_policy.allow_custom_rule_weights,
                         key=f"rule_w_{rule_key}",
                     )
                     active_weights[rule_key] = int(w_val)
@@ -1535,7 +1478,7 @@ def main() -> None:
     st.title(t("app_title", lang))
     st.caption(t("app_subtitle", lang))
 
-    # Legal & Privacy Disclaimer (expanded on first visit, collapsible/dismissible via session_state)
+    # Legal & Privacy Disclaimer
     if "disclaimer_dismissed" not in st.session_state:
         st.session_state["disclaimer_dismissed"] = False
 
@@ -1545,6 +1488,14 @@ def main() -> None:
             if st.button(t("disclaimer_ack_btn", lang), key="btn_dismiss_disclaimer"):
                 st.session_state["disclaimer_dismissed"] = True
                 st.rerun()
+
+    # Enforce Named Workspace Plan Gate if selected
+    if ws_mode == "named":
+        try:
+            enforce_named_workspace_entitlement(current_plan_tier)
+        except PlanEntitlementError as pe:
+            st.warning(t("plan_locked_banner", lang, plan=get_plan_display_name(current_plan_tier, lang), msg=pe.get_localized_message(lang)))
+            return
 
     if not workspace_unlocked:
         st.warning(t("workspace_locked_banner", lang, ws=active_ws_slug))
@@ -1558,7 +1509,7 @@ def main() -> None:
     ensure_composite_audit_indexes(engine)
     SessionLocal = build_session_factory(engine)
 
-    # 4. Collapsible Warehouse Maintenance (inside sidebar after engine init)
+    # 5. Collapsible Warehouse Maintenance
     with st.sidebar:
         with st.expander(t("sidebar_warehouse", lang), expanded=False):
             if st.button(t("reset_warehouse_btn", lang), type="secondary", use_container_width=True):
@@ -1568,47 +1519,71 @@ def main() -> None:
                 st.rerun()
 
     # ---------------------------------------------------------------------------
-    # Section 1: Invoice Ingestion (Multi-File Batch + Smart Deduplication)
+    # Section 1: Invoice Ingestion (Plan-Gated Formats, Batch Size & PO Matching)
     # ---------------------------------------------------------------------------
     st.subheader(t("section_ingest", lang))
+    allowed_exts_ui = sorted(e.lstrip(".") for e in plan_policy.allowed_import_extensions)
+    formats_label = ", ".join(e.upper() for e in allowed_exts_ui)
+
     uploaded_files = st.file_uploader(
-        t("upload_label", lang),
+        t("upload_label", lang, formats=formats_label, batch=plan_policy.max_files_per_batch),
         type=["pdf", "csv", "xlsx"],
         accept_multiple_files=True,
         help=t("upload_help", lang),
     )
-    reference_po_file = st.file_uploader(
-        t("po_upload_label", lang),
-        type=["pdf", "csv", "xlsx"],
-        accept_multiple_files=False,
-        help=t("po_upload_help", lang),
-        key="reference_po_uploader",
-    )
+
+    reference_po_file = None
+    if plan_policy.allow_po_matching:
+        reference_po_file = st.file_uploader(
+            t("po_upload_label", lang),
+            type=["pdf", "csv", "xlsx"],
+            accept_multiple_files=False,
+            help=t("po_upload_help", lang),
+            key="reference_po_uploader",
+        )
+    else:
+        try:
+            enforce_po_matching_entitlement(current_plan_tier)
+        except PlanEntitlementError as pe_po:
+            st.caption(t("plan_locked_banner", lang, plan=get_plan_display_name(current_plan_tier, lang), msg=pe_po.get_localized_message(lang)))
+
     if uploaded_files and st.button(t("process_btn", lang), type="primary"):
         try:
-            results = []
-            duplicate_warnings = []
-            date_warnings = []
-            review_warnings = []
-            po_warnings = []
-            vendor_spike_warnings = []
-            errors = []
-            seen_hashes_in_batch: Dict[str, str] = {}
-            total_files = len(uploaded_files)
-            progress_bar = st.progress(0.0)
-            status_text = st.empty()
+            with SessionLocal() as session:
+                existing_invoice_count = session.query(FactInvoice).count()
 
-            po_ref_number = ""
-            po_vendor_name = ""
-            po_ref_items = []
-            if reference_po_file is not None:
-                po_ref_number, po_vendor_name, po_ref_items = parse_reference_po_document(
-                    reference_po_file.getvalue(),
-                    reference_po_file.name,
-                    api_key=effective_api_key,
+                # Backend + UI Entitlement Guard for upload batch count, extensions & quota
+                enforce_upload_entitlements(
+                    plan_tier=current_plan_tier,
+                    filenames=[u.name for u in uploaded_files],
+                    existing_invoice_count=existing_invoice_count,
                 )
 
-            with SessionLocal() as session:
+                if reference_po_file is not None:
+                    enforce_po_matching_entitlement(current_plan_tier)
+
+                results = []
+                duplicate_warnings = []
+                date_warnings = []
+                review_warnings = []
+                po_warnings = []
+                vendor_spike_warnings = []
+                errors = []
+                seen_hashes_in_batch: Dict[str, str] = {}
+                total_files = len(uploaded_files)
+                progress_bar = st.progress(0.0)
+                status_text = st.empty()
+
+                po_ref_number = ""
+                po_vendor_name = ""
+                po_ref_items = []
+                if reference_po_file is not None:
+                    po_ref_number, po_vendor_name, po_ref_items = parse_reference_po_document(
+                        reference_po_file.getvalue(),
+                        reference_po_file.name,
+                        api_key=effective_api_key,
+                    )
+
                 existing_hashes: Set[str] = {
                     row[0] for row in session.query(FactInvoice.file_sha256).all() if row[0]
                 }
@@ -1618,6 +1593,14 @@ def main() -> None:
                         t("processing_file", lang, current=file_idx, total=total_files, filename=uploaded.name)
                     )
                     try:
+                        # Re-verify quota dynamically inside batch loop
+                        current_total_in_db = session.query(FactInvoice).count()
+                        enforce_upload_entitlements(
+                            plan_tier=current_plan_tier,
+                            filenames=[uploaded.name],
+                            existing_invoice_count=current_total_in_db,
+                        )
+
                         file_bytes = uploaded.getvalue()
                         base_hash = compute_sha256(file_bytes)
                         lower_name = uploaded.name.lower()
@@ -1675,21 +1658,19 @@ def main() -> None:
                                         rule_weight=int(active_weights.get("LOW_EXTRACTION_CONFIDENCE", 25)),
                                     )
                                     res["needs_human_review"] = True
-                                    res["missing_or_suspect_fields"] = (
-                                        conf_report.missing_fields + conf_report.suspect_fields
-                                    )
                                     review_warnings.append(f"{uploaded.name}: {conf_report.arabic_summary}")
                             if is_future_dt and isinstance(res, dict):
                                 enforce_future_date_audit_flag(session, res.get("invoice_key"), True)
                                 res["risk_level"] = "HIGH"
                                 res["future_issue_date_alert"] = dt_warn
-                            if isinstance(res, dict):
+                            if isinstance(res, dict) and plan_policy.allow_vendor_profiling:
                                 try:
                                     v_spike = evaluate_vendor_volume_spike(
                                         conn_or_session=session,
                                         vendor_name=str(getattr(invoice, "vendor_name", "") or ""),
                                         current_invoice_amount=float(getattr(invoice, "grand_total_amount", 0.0) or 0.0),
                                         exclude_invoice_key=res.get("invoice_key"),
+                                        plan_tier=current_plan_tier,
                                     )
                                     if v_spike.triggered:
                                         enforce_vendor_volume_spike_flag(
@@ -1704,9 +1685,10 @@ def main() -> None:
                                         vendor_spike_warnings.append(
                                             f"{uploaded.name} ({v_spike.vendor_name}): {v_spike.current_invoice_amount:,.2f} مقابل المتوسط التاريخي {v_spike.historical_avg_invoice:,.2f} ({v_spike.spike_multiple:.1f}x)"
                                         )
-                                except Exception:
+                                except PlanEntitlementError:
                                     pass
                             if po_ref_items and isinstance(res, dict):
+                                enforce_po_matching_entitlement(current_plan_tier)
                                 po_report = match_invoice_against_po(
                                     invoice=invoice,
                                     invoice_lines=lines,
@@ -1719,9 +1701,6 @@ def main() -> None:
                                         session, res.get("invoice_key"), po_report, active_weights
                                     )
                                     res["risk_level"] = "HIGH"
-                                    res["po_matching_alerts"] = [
-                                        f.model_dump() for f in po_report.findings
-                                    ]
                                     for f in po_report.findings:
                                         po_warnings.append(
                                             f"{uploaded.name} [{f.rule_code}]: {f.item_description} — {f.variance_detail}"
@@ -1740,6 +1719,13 @@ def main() -> None:
                         else:
                             batch = parse_tabular_invoices(file_bytes, uploaded.name)
                             for idx, (invoice, lines) in enumerate(batch, start=1):
+                                if plan_policy.max_total_invoices is not None and session.query(FactInvoice).count() >= plan_policy.max_total_invoices:
+                                    raise PlanEntitlementError(
+                                        feature_code="WORKSPACE_INVOICE_QUOTA",
+                                        current_plan=current_plan_tier,
+                                        required_plan="pro" if current_plan_tier == "starter" else "enterprise",
+                                        message_ar=f"تم بلوغ الحد الأقصى للفواتير ({plan_policy.max_total_invoices}) أثناء استيراد الجدول.",
+                                    )
                                 row_hash = compute_sha256(
                                     f"{base_hash}:{idx}:{invoice.vendor_name}:{invoice.invoice_number}".encode("utf-8")
                                 )
@@ -1773,9 +1759,6 @@ def main() -> None:
                                             rule_weight=int(active_weights.get("LOW_EXTRACTION_CONFIDENCE", 25)),
                                         )
                                         res["needs_human_review"] = True
-                                        res["missing_or_suspect_fields"] = (
-                                            conf_report.missing_fields + conf_report.suspect_fields
-                                        )
                                         review_warnings.append(
                                             f"{uploaded.name} (#{idx}): {conf_report.arabic_summary}"
                                         )
@@ -1783,13 +1766,14 @@ def main() -> None:
                                     enforce_future_date_audit_flag(session, res.get("invoice_key"), True)
                                     res["risk_level"] = "HIGH"
                                     res["future_issue_date_alert"] = dt_warn
-                                if isinstance(res, dict):
+                                if isinstance(res, dict) and plan_policy.allow_vendor_profiling:
                                     try:
                                         v_spike = evaluate_vendor_volume_spike(
                                             conn_or_session=session,
                                             vendor_name=str(getattr(invoice, "vendor_name", "") or ""),
                                             current_invoice_amount=float(getattr(invoice, "grand_total_amount", 0.0) or 0.0),
                                             exclude_invoice_key=res.get("invoice_key"),
+                                            plan_tier=current_plan_tier,
                                         )
                                         if v_spike.triggered:
                                             enforce_vendor_volume_spike_flag(
@@ -1800,13 +1784,13 @@ def main() -> None:
                                                 rule_weight=int(active_weights.get("VENDOR_VOLUME_SPIKE", 35)),
                                             )
                                             res["risk_level"] = "HIGH"
-                                            res["vendor_volume_spike"] = v_spike.model_dump()
                                             vendor_spike_warnings.append(
                                                 f"{uploaded.name} (#{idx}) ({v_spike.vendor_name}): {v_spike.current_invoice_amount:,.2f} مقابل المتوسط التاريخي {v_spike.historical_avg_invoice:,.2f} ({v_spike.spike_multiple:.1f}x)"
                                             )
-                                    except Exception:
+                                    except PlanEntitlementError:
                                         pass
                                 if po_ref_items and isinstance(res, dict):
+                                    enforce_po_matching_entitlement(current_plan_tier)
                                     po_report = match_invoice_against_po(
                                         invoice=invoice,
                                         invoice_lines=lines,
@@ -1819,9 +1803,6 @@ def main() -> None:
                                             session, res.get("invoice_key"), po_report, active_weights
                                         )
                                         res["risk_level"] = "HIGH"
-                                        res["po_matching_alerts"] = [
-                                            f.model_dump() for f in po_report.findings
-                                        ]
                                         for f in po_report.findings:
                                             po_warnings.append(
                                                 f"{uploaded.name} (#{idx}) [{f.rule_code}]: {f.item_description} — {f.variance_detail}"
@@ -1837,6 +1818,15 @@ def main() -> None:
                                 file_bytes=file_bytes,
                                 invoice_keys=created_invoice_keys_for_file,
                             )
+                    except PlanEntitlementError as pe_file:
+                        errors.append(
+                            t(
+                                "plan_locked_banner",
+                                lang,
+                                plan=get_plan_display_name(current_plan_tier, lang),
+                                msg=pe_file.get_localized_message(lang),
+                            )
+                        )
                     except Exception as file_exc:
                         errors.append(
                             t("file_error", lang, filename=uploaded.name, err=sanitize_error_message(file_exc))
@@ -1887,6 +1877,15 @@ def main() -> None:
                     st.caption(f"• {warn_msg}")
             for err_msg in errors:
                 st.error(err_msg)
+        except PlanEntitlementError as pe_batch:
+            st.warning(
+                t(
+                    "plan_locked_banner",
+                    lang,
+                    plan=get_plan_display_name(current_plan_tier, lang),
+                    msg=pe_batch.get_localized_message(lang),
+                )
+            )
         except Exception as exc:
             st.error(f"{t('error_prefix', lang)}: {sanitize_error_message(exc)}")
 
@@ -1965,21 +1964,24 @@ def main() -> None:
             f"{total_disc_val:,.2f} {selected_currency}" if pd.notna(total_disc_val) else "—",
         )
 
-        date_col_name = "issue_date" if "issue_date" in open_invoices_df.columns and open_invoices_df["issue_date"].notna().any() else "invoice_date"
-        if date_col_name in open_invoices_df.columns:
-            parsed_dates = pd.to_datetime(open_invoices_df[date_col_name], errors="coerce")
-            today_dt = date.today()
-            future_date_rows = open_invoices_df[parsed_dates.notna() & (parsed_dates.dt.date > today_dt)]
-            if not future_date_rows.empty:
-                st.error(t("future_date_warning", lang, count=len(future_date_rows), today=today_dt.isoformat()))
-
-        valid_vat_rows = open_invoices_df.dropna(subset=["subtotal_amount", "tax_amount"])
-        valid_vat_rows = valid_vat_rows[valid_vat_rows["subtotal_amount"] > 0]
-        if not valid_vat_rows.empty:
-            effective_vat_pct = (valid_vat_rows["tax_amount"] / valid_vat_rows["subtotal_amount"]) * 100.0
-            vat_mismatches = valid_vat_rows[(effective_vat_pct - vat_rate_pct).abs() > vat_tolerance_pct]
-            if not vat_mismatches.empty:
-                st.warning(t("vat_audit_warning", lang, count=len(vat_mismatches), vat=f"{vat_rate_pct:g}"))
+        # Vendor Behavioral Profiling Section (Plan-Gated)
+        with st.expander(t("vendor_behavioral_section", lang), expanded=False):
+            try:
+                enforce_vendor_profiling_entitlement(current_plan_tier)
+                df_vendor_profiles = fetch_all_vendor_profiles_dataframe(
+                    engine, plan_tier=current_plan_tier
+                )
+                if not df_vendor_profiles.empty:
+                    st.dataframe(localize_columns(df_vendor_profiles, lang), use_container_width=True)
+            except PlanEntitlementError as pe_vp:
+                st.info(
+                    t(
+                        "plan_locked_banner",
+                        lang,
+                        plan=get_plan_display_name(current_plan_tier, lang),
+                        msg=pe_vp.get_localized_message(lang),
+                    )
+                )
 
         col_f1, col_f2 = st.columns(2)
         with col_f1:
@@ -2038,7 +2040,6 @@ def main() -> None:
 
                 st.info(f"{t('audit_notes_prefix', lang)}: {notes_val if pd.notna(notes_val) else '—'}")
 
-                # Original Document Download & Image Preview (with graceful missing-file guard)
                 orig_bytes, orig_name, orig_mime = load_original_attachment_for_invoice(
                     workspace_slug=active_ws_slug,
                     invoice_key=int(selected_key),
@@ -2115,35 +2116,68 @@ def main() -> None:
             st.dataframe(localized_lines_df, use_container_width=True, column_config=lines_col_cfg)
 
         # ---------------------------------------------------------------------------
-        # Section 3: Clean Exports
+        # Section 3: Clean Exports (Plan-Gated Formats)
         # ---------------------------------------------------------------------------
         st.divider()
         st.subheader(t("section_exports", lang))
         col_e1, col_e2, col_e3 = st.columns(3)
-        col_e1.download_button(
-            label=t("export_csv", lang),
-            data=filtered_df.to_csv(index=False).encode("utf-8-sig"),
-            file_name="invoices_intelligence.csv",
-            mime="text/csv",
-        )
-        excel_bytes = build_executive_excel_report(
-            df_raw=filtered_df,
-            df_display=localized_invoices_df,
-            currency=selected_currency,
-            lang=lang,
-        )
-        col_e2.download_button(
-            label=t("export_excel", lang),
-            data=excel_bytes,
-            file_name="invoices_intelligence.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-        col_e3.download_button(
-            label=t("export_json", lang),
-            data=filtered_df.to_json(orient="records", indent=2).encode("utf-8"),
-            file_name="invoices_intelligence.json",
-            mime="application/json",
-        )
+
+        with col_e1:
+            try:
+                enforce_export_entitlement(current_plan_tier, "csv")
+                st.download_button(
+                    label=t("export_csv", lang),
+                    data=filtered_df.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="invoices_intelligence.csv",
+                    mime="text/csv",
+                )
+            except PlanEntitlementError as pe_csv:
+                st.caption(pe_csv.get_localized_message(lang))
+
+        with col_e2:
+            try:
+                enforce_export_entitlement(current_plan_tier, "xlsx")
+                excel_bytes = build_executive_excel_report(
+                    df_raw=filtered_df,
+                    df_display=localized_invoices_df,
+                    currency=selected_currency,
+                    lang=lang,
+                    plan_tier=current_plan_tier,
+                )
+                st.download_button(
+                    label=t("export_excel", lang),
+                    data=excel_bytes,
+                    file_name="invoices_intelligence.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            except PlanEntitlementError as pe_xlsx:
+                st.info(
+                    t(
+                        "plan_locked_banner",
+                        lang,
+                        plan=get_plan_display_name(current_plan_tier, lang),
+                        msg=pe_xlsx.get_localized_message(lang),
+                    )
+                )
+
+        with col_e3:
+            try:
+                enforce_export_entitlement(current_plan_tier, "json")
+                st.download_button(
+                    label=t("export_json", lang),
+                    data=filtered_df.to_json(orient="records", indent=2).encode("utf-8"),
+                    file_name="invoices_intelligence.json",
+                    mime="application/json",
+                )
+            except PlanEntitlementError as pe_json:
+                st.info(
+                    t(
+                        "plan_locked_banner",
+                        lang,
+                        plan=get_plan_display_name(current_plan_tier, lang),
+                        msg=pe_json.get_localized_message(lang),
+                    )
+                )
 
 
 try:

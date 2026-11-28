@@ -7,6 +7,7 @@ dim_vendors to compute:
 - Percentage of month-end invoices issued in the last 3 days of the month (month_end_ratio_pct)
 - VENDOR_VOLUME_SPIKE detection when a new invoice exceeds N multiples
   (default 2.5x) of the vendor's historical average invoice amount.
+Enforces subscription plan entitlement when `plan_tier` is supplied.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+
+from app.security.plan_entitlements import enforce_vendor_profiling_entitlement
 
 
 class VendorBehaviorProfile(BaseModel):
@@ -73,7 +75,6 @@ def _is_month_end_last_3_days(dt: Optional[date]) -> bool:
 def _is_round_invoice_amount(amount: float) -> bool:
     if amount <= 0:
         return False
-    # Exact multiple of 500 or 1000 with zero fractional cents
     return round(amount, 2) % 500 == 0
 
 
@@ -97,7 +98,6 @@ def _query_vendor_historical_rows(
     dd_rows = conn_or_session.execute(text("PRAGMA table_info(dim_dates);")).fetchall()
     dd_cols = {str(r[1]).lower() for r in dd_rows}
 
-    # Resolve vendor name column dynamically across dim_vendors and fact_invoices
     vendor_candidates: List[str] = []
     join_vendor = ""
     if dv_cols and "vendor_key" in fact_cols and "vendor_key" in dv_cols:
@@ -112,12 +112,8 @@ def _query_vendor_historical_rows(
             vendor_candidates.append(f"fi.{cand}")
             break
 
-    if vendor_candidates:
-        vendor_expr = f"COALESCE({', '.join(vendor_candidates)}, 'Unknown')"
-    else:
-        vendor_expr = "'Unknown'"
+    vendor_expr = f"COALESCE({', '.join(vendor_candidates)}, 'Unknown')" if vendor_candidates else "'Unknown'"
 
-    # Resolve date column dynamically across fact_invoices and dim_dates
     date_candidates: List[str] = []
     join_date = ""
     for cand in ("invoice_date", "issue_date", "created_at"):
@@ -171,8 +167,12 @@ def compute_vendor_behavior_profile(
     conn_or_session: Any,
     vendor_name: str,
     exclude_invoice_key: Optional[int] = None,
+    plan_tier: Optional[str] = None,
 ) -> VendorBehaviorProfile:
     """Compute longitudinal behavioral metrics for a specific vendor from the Star Schema."""
+    if plan_tier is not None:
+        enforce_vendor_profiling_entitlement(plan_tier)
+
     rows = _query_vendor_historical_rows(
         conn_or_session,
         vendor_name=vendor_name,
@@ -207,12 +207,16 @@ def evaluate_vendor_volume_spike(
     exclude_invoice_key: Optional[int] = None,
     min_historical_invoices: int = 3,
     spike_multiplier: float = 2.5,
+    plan_tier: Optional[str] = None,
 ) -> VendorVolumeSpikeResult:
     """
     Detect VENDOR_VOLUME_SPIKE when a vendor with established history
     (default >= 3 prior invoices) submits an invoice exceeding `spike_multiplier`
     (default 2.5x) of their historical average invoice amount.
     """
+    if plan_tier is not None:
+        enforce_vendor_profiling_entitlement(plan_tier)
+
     profile = compute_vendor_behavior_profile(
         conn_or_session=conn_or_session,
         vendor_name=vendor_name,
@@ -250,16 +254,17 @@ def evaluate_vendor_volume_spike(
     )
 
 
-def fetch_all_vendor_profiles_dataframe(engine: Engine) -> pd.DataFrame:
+def fetch_all_vendor_profiles_dataframe(
+    engine: Engine,
+    plan_tier: Optional[str] = None,
+) -> pd.DataFrame:
     """
     Return an analytical DataFrame summarizing behavioral metrics for every
-    vendor in the Star Schema warehouse:
-    - vendor_name
-    - invoice_count
-    - historical_avg_invoice
-    - round_amount_ratio_pct
-    - month_end_ratio_pct
+    vendor in the Star Schema warehouse. Enforces subscription plan entitlement.
     """
+    if plan_tier is not None:
+        enforce_vendor_profiling_entitlement(plan_tier)
+
     columns = [
         "vendor_name",
         "invoice_count",
