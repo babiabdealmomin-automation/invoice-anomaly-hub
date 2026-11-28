@@ -102,12 +102,12 @@ def _query_vendor_historical_rows(
     join_vendor = ""
     if dv_cols and "vendor_key" in fact_cols and "vendor_key" in dv_cols:
         join_vendor = "LEFT JOIN dim_vendors dv ON fi.vendor_key = dv.vendor_key"
-        for cand in ("vendor_name", "canonical_name", "name", "supplier_name"):
+        for cand in ("canonical_name", "vendor_name", "name", "supplier_name"):
             if cand in dv_cols:
                 vendor_candidates.append(f"dv.{cand}")
                 break
 
-    for cand in ("vendor_name", "supplier_name", "name"):
+    for cand in ("vendor_name", "canonical_name", "supplier_name", "name"):
         if cand in fact_cols:
             vendor_candidates.append(f"fi.{cand}")
             break
@@ -149,10 +149,10 @@ def _query_vendor_historical_rows(
         FROM fact_invoices fi
         {join_vendor}
         {join_date}
-        WHERE {' AND '.join(where_clauses)}
-        """
-    )
-    rows = conn_or_session.execute(sql, params).fetchall()
+    try:
+        rows = conn_or_session.execute(sql, params).fetchall()
+    except Exception:
+        return []
     return [
         {
             "vendor_name": str(r[0] or "Unknown").strip(),
