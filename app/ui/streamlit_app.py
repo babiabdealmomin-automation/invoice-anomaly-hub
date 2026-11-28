@@ -1108,6 +1108,19 @@ def _call_with_optional_plan_tier(func, *args, plan_tier: str | None = None, **k
         pass
     return func(*args, **kwargs)
 
+
+def evaluate_issue_date_realism(invoice, lang: str = "ar") -> tuple[bool, str]:
+    """Check if the extracted invoice issue/invoice date is in the future beyond today."""
+    raw_dt = getattr(invoice, "issue_date", None) or getattr(invoice, "invoice_date", None)
+    if not raw_dt:
+        return False, ""
+    parsed_dt = pd.to_datetime(raw_dt, errors="coerce")
+    if pd.isna(parsed_dt):
+        return False, ""
+    today_dt = date.today()
+    if parsed_dt.date() <= today_dt:
+        return False, ""
+
     days_ahead = (parsed_dt.date() - today_dt).days
     inv_num = str(getattr(invoice, "invoice_number", "") or "N/A")
     inv_dt_str = parsed_dt.date().isoformat()
