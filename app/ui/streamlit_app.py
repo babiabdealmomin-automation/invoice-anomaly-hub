@@ -10,6 +10,7 @@ import uuid
 from datetime import date
 import hashlib
 import hmac
+import inspect
 import json
 import os
 from io import BytesIO
@@ -141,7 +142,7 @@ from app.warehouse.repository import (
 
 # Set page config immediately at top-level so Streamlit always renders the app shell
 st.set_page_config(
-    page_title="مدقّق الفواتير الذكي v.01",
+    page_title="مدقّق الفواتير الذكي v.01 BETA",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -171,7 +172,7 @@ SUPPORTED_LANGUAGES: Dict[str, str] = {
 
 TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "ar": {
-        "app_title": "مدقّق الفواتير الذكي v.01",
+        "app_title": "مدقّق الفواتير الذكي v.01 BETA",
         "app_subtitle": "استخراج ذكي لملفات PDF • تدقيق حسابي حتمي • تصدير تقارير المستودع",
         "disclaimer_title": "⚖️ تنويه قانوني وخصوصية البيانات",
         "disclaimer_body": "تنويه قانوني وخصوصية البيانات: هذه المنصة أداة ذكية مساعدة للتدقيق المحاسبي وكشف الشذوذ، ولا تُعدّ مراجعة قانونية أو ضريبية معتمدة أو بديلاً عن المحاسب القانوني، وتبقى المسؤولية النهائية عن القرارات المالية على المستخدم. تُعالج المستندات في مساحة عمل معزولة ومشفّرة، مع إمكانية التصدير والحذف الفوري، ويُراعى الالتزام بسياسات حوكمة البيانات المعتمدة في مؤسستك.",
@@ -312,7 +313,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "desc_VENDOR_VOLUME_SPIKE": "تجاوز قيمة الفاتورة الحالية ضعفين ونصف أو أكثر من متوسط فواتير المورّد التاريخية.",
     },
     "en": {
-        "app_title": "Invoice Spend & Anomaly Intelligence Hub",
+        "app_title": "Invoice Spend & Anomaly Intelligence Hub v.01 BETA",
         "app_subtitle": "Native PDF Document Intelligence • Deterministic Audit • Warehouse Exports",
         "disclaimer_title": "⚖️ Legal & Privacy Notice",
         "disclaimer_body": "Legal & Privacy Notice: This platform is an intelligent decision-support tool for invoice auditing and anomaly detection; it does not constitute certified legal, tax, or statutory audit advice, and final financial decisions remain the user's responsibility. Documents are processed within an isolated, encrypted workspace with instant export and deletion controls; please follow your organization's internal data governance policies.",
@@ -453,7 +454,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "desc_VENDOR_VOLUME_SPIKE": "Current invoice amount exceeds 2.5x or more of the vendor's historical average.",
     },
     "fr": {
-        "app_title": "Plateforme d'Audit des Factures et Détection d'Anomalies",
+        "app_title": "Plateforme d'Audit des Factures et Détection d'Anomalies v.01 BETA",
         "app_subtitle": "Extraction native PDF • Audit arithmétique déterministe • Exports d'entrepôt",
         "disclaimer_title": "⚖️ Mention légale et confidentialité",
         "disclaimer_body": "Mention légale et confidentialité : Cette plateforme est un outil d'aide à l'audit comptable et à la détection d'anomalies ; elle ne remplace pas un expert-comptable ou un commissaire aux comptes, et les décisions financières finales relèvent de la responsabilité de l'utilisateur. Les documents sont traités dans un espace isolé et chiffré avec contrôle d'exportation et de suppression ; veuillez respecter les politiques de gouvernance des données de votre organisation.",
@@ -1095,17 +1096,17 @@ def sanitize_error_message(err: object) -> str:
     return msg
 
 
-def evaluate_issue_date_realism(invoice: object, lang: str = "ar") -> tuple[bool, str]:
-    """Verify that the invoice issue date does not exceed today's date."""
-    raw_dt = getattr(invoice, "issue_date", None) or getattr(invoice, "invoice_date", None)
-    if raw_dt is None:
-        return False, ""
-    parsed_dt = pd.to_datetime(raw_dt, errors="coerce")
-    if pd.isna(parsed_dt):
-        return False, ""
-    today_dt = date.today()
-    if parsed_dt.date() <= today_dt:
-        return False, ""
+def _call_with_optional_plan_tier(func, *args, plan_tier: str | None = None, **kwargs):
+    """Safely pass `plan_tier` only if the target backend function signature accepts it."""
+    try:
+        sig = inspect.signature(func)
+        if "plan_tier" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            kwargs["plan_tier"] = plan_tier
+    except (TypeError, ValueError):
+        pass
+    return func(*args, **kwargs)
 
     days_ahead = (parsed_dt.date() - today_dt).days
     inv_num = str(getattr(invoice, "invoice_number", "") or "N/A")
@@ -1665,7 +1666,9 @@ def main() -> None:
                                 res["future_issue_date_alert"] = dt_warn
                             if isinstance(res, dict) and plan_policy.allow_vendor_profiling:
                                 try:
-                                    v_spike = evaluate_vendor_volume_spike(
+                                    enforce_vendor_profiling_entitlement(current_plan_tier)
+                                    v_spike = _call_with_optional_plan_tier(
+                                        evaluate_vendor_volume_spike,
                                         conn_or_session=session,
                                         vendor_name=str(getattr(invoice, "vendor_name", "") or ""),
                                         current_invoice_amount=float(getattr(invoice, "grand_total_amount", 0.0) or 0.0),
@@ -1768,7 +1771,9 @@ def main() -> None:
                                     res["future_issue_date_alert"] = dt_warn
                                 if isinstance(res, dict) and plan_policy.allow_vendor_profiling:
                                     try:
-                                        v_spike = evaluate_vendor_volume_spike(
+                                        enforce_vendor_profiling_entitlement(current_plan_tier)
+                                        v_spike = _call_with_optional_plan_tier(
+                                            evaluate_vendor_volume_spike,
                                             conn_or_session=session,
                                             vendor_name=str(getattr(invoice, "vendor_name", "") or ""),
                                             current_invoice_amount=float(getattr(invoice, "grand_total_amount", 0.0) or 0.0),
@@ -1968,8 +1973,10 @@ def main() -> None:
         with st.expander(t("vendor_behavioral_section", lang), expanded=False):
             try:
                 enforce_vendor_profiling_entitlement(current_plan_tier)
-                df_vendor_profiles = fetch_all_vendor_profiles_dataframe(
-                    engine, plan_tier=current_plan_tier
+                df_vendor_profiles = _call_with_optional_plan_tier(
+                    fetch_all_vendor_profiles_dataframe,
+                    engine,
+                    plan_tier=current_plan_tier,
                 )
                 if not df_vendor_profiles.empty:
                     st.dataframe(localize_columns(df_vendor_profiles, lang), use_container_width=True)
@@ -2137,7 +2144,8 @@ def main() -> None:
         with col_e2:
             try:
                 enforce_export_entitlement(current_plan_tier, "xlsx")
-                excel_bytes = build_executive_excel_report(
+                excel_bytes = _call_with_optional_plan_tier(
+                    build_executive_excel_report,
                     df_raw=filtered_df,
                     df_display=localized_invoices_df,
                     currency=selected_currency,
