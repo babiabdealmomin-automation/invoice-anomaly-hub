@@ -40,7 +40,7 @@ class ExtractedInvoice(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _capture_raw_invalid_issue_date(cls, data: Any) -> Any:
+    def _capture_raw_invalid_dates(cls, data: Any) -> Any:
         if isinstance(data, dict):
             raw_dt = data.get("issue_date") or data.get("invoice_date")
             if raw_dt is not None and not isinstance(raw_dt, date):
@@ -64,6 +64,4 @@ class ExtractedInvoice(BaseModel):
         try:
             return date.fromisoformat(text[:10])
         except ValueError:
-            # Return None instead of raising ValidationError so distorted/impossible
-            # dates (e.g., '2026-12-32') are audited and flagged rather than rejected.
             return None

@@ -1,4 +1,3 @@
-```python
 """
 Streamlit interactive dashboard for Invoice Spend & Anomaly Intelligence Hub.
 Self-contained multilingual UI (Arabic with mobile-safe RTL, English, French) and
@@ -298,101 +297,6 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "desc_ARITHMETIC_MISMATCH": "عدم تطابق ناتج (الكمية × سعر الوحدة) مع إجمالي البند.",
         "desc_PRICE_SPIKE": "تجاوز سعر الوحدة لمتوسط الأسعار التاريخية لنفس المورّد.",
         "desc_NEAR_DUPLICATE_INVOICE": "وجود فاتورة أخرى لنفس المورّد بمبلغ متقارب جداً.",
-        "desc_SPLIT_INVOICE_PATTERN": "تعدد الفواتير
-```ء مساحة عمل جديدة من الشريط الجانبي.",
-        "workspace_unlocked_badge": "🔓 مساحة العمل مفتوحة ومؤمّنة: {ws}",
-        "active_workspace_badge": "مساحة العمل النشطة: {ws}",
-        "new_isolated_session_btn": "🆕 بدء جلسة جديدة معزولة",
-        "api_key_server_active": "🔒 مفتاح الخادم مفعّل ومعزول بأمان",
-        "api_key_missing": "⚠️ مفتاح API غير مضبوط في إعدادات الخادم (Secrets)",
-        "reporting_currency": "💱 عملة العرض والتقييم المالي",
-        "vat_rate_pct": "نسبة ضريبة القيمة المضافة القياسية (VAT %)",
-        "vat_tolerance_pct": "هامش التسامح في مطابقة الضريبة (%)",
-        "price_spike_pct": "عتبة ارتفاع سعر الوحدة (%)",
-        "near_duplicate_days": "نافذة رصد التكرار والتجزئة (أيام)",
-        "procurement_threshold": "سقف الاعتماد المالي المباشر ({currency})",
-        "confidence_threshold_pct": "حد ثقة القراءة الآلية الأدنى (%)",
-        "sidebar_warehouse": "🗄️ صيانة مستودع البيانات",
-        "reset_warehouse_btn": "🗑️ إعادة تهيئة المستودع",
-        "reset_warehouse_success": "تم تفريغ المستودع وإعادة تهيئته بنجاح.",
-        "sidebar_rule_weights": "⚖️ أوزان وتفعيل قواعد التدقيق المحاسبي",
-        "rule_weight": "وزن القاعدة: {label}",
-        "section_ingest": "1. استيراد الفواتير (PDF / CSV / XLSX)",
-        "upload_label": "ارفع ملفات الفواتير (الصيغ المتاحة لباقتك: {formats} | الحد: {batch} ملف/دفعة)",
-        "upload_help": "يمكنك تحديد ورفع عدة ملفات دفعة واحدة مع منع التكرار الحرفي عبر بصمة SHA-256.",
-        "po_upload_label": "📎 مستند مرجعي للمطابقة الثنائية (اختياري: أمر شراء PO أو عرض سعر PDF/CSV/XLSX)",
-        "po_upload_help": "ارفع أمر الشراء أو عرض السعر المعتمد لمطابقة أسعار الوحدة والكميات وكشف البنود غير المعتمدة تلقائياً.",
-        "po_mismatch_warning": "📋 تنبيه المطابقة الثنائية مع أمر الشراء ({po_ref}): تم رصد {count} مخالفة في الأسعار أو الكميات أو البنود غير المعتمدة.",
-        "process_btn": "🚀 تحليل وتخزين الملفات في المستودع",
-        "processing_spinner": "جارٍ استخراج البيانات وإجراء التدقيق الحسابي وتقييم المخاطر...",
-        "processing_file": "جارٍ معالجة الملف ({current}/{total}): {filename}...",
-        "upload_success": "تمت معالجة وتخزين {count} سجل فاتورة من {files} ملف(ات) بنجاح.",
-        "duplicate_in_batch": "تم تخطي الملف المكرر داخل الدفعة المرفوعة: '{filename}' (مطابق تماماً لملف '{original}').",
-        "duplicate_in_warehouse": "تم تخطي الملف '{filename}': موجود مسبقاً في مستودع البيانات (بصمة SHA-256 متطابقة).",
-        "duplicate_summary": "⚠️ تم تخطي {skipped} ملف(ات) مكررة تلقائياً لحماية المستودع وتوفير استهلاك API.",
-        "file_error": "تعذرت معالجة الملف '{filename}': {err}",
-        "error_prefix": "خطأ",
-        "section_overview": "2. نظرة عامة على المصروفات والمخاطر",
-        "no_data_yet": "لا توجد فواتير مخزنة بعد. ارفع ملفاً مدعوماً أعلاه للبدء.",
-        "kpi_total_invoices": "عدد الفواتير",
-        "kpi_total_spend": "إجمالي المصروفات ({currency})",
-        "kpi_high_risk": "فواتير تتطلب مراجعة عاجلة",
-        "kpi_total_discrepancy": "إجمالي الفروقات الحسابية ({currency})",
-        "vat_audit_warning": "⚠️ تنبيه ضريبي: تم رصد {count} فاتورة يختلف فيها مبلغ ضريبة القيمة المضافة عن النسبة القياسية ({vat}%).",
-        "future_date_warning": "📅 تنبيه واقعية التاريخ: تم رصد {count} فاتورة تحمل تاريخ إصدار مستقبلي يتعدى اليوم الحالي ({today}).",
-        "human_review_warning": "🔍 مراجعة بشرية مطلوبة (NEEDS_HUMAN_REVIEW): تم رصد {count} فاتورة تقل درجة ثقة استخراجها عن {threshold}% بسبب نقص أو عدم وضوح حقول أساسية.",
-        "vendor_spike_warning": "📈 تنبيه السلوك التاريخي للمورّد (VENDOR_VOLUME_SPIKE): تم رصد {count} فاتورة تتجاوز أضعاف المتوسط التاريخي للمورّد.",
-        "vendor_behavioral_section": "🧠 ملف السلوك التاريخي للمورّدين (Vendor Behavioral Profiling)",
-        "spend_by_vendor": "المصروفات حسب المورّد",
-        "vendor_risk_summary": "ملخص المخاطر والفروقات حسب المورّد",
-        "filter_risk_level": "تصفية حسب مستوى الخطورة",
-        "filter_review_status": "تصفية حسب قرار المراجعة المحاسبية",
-        "hide_closed_alerts_toggle": "إخفاء التنبيهات المغلقة/المبررة (APPROVED / DISMISSED) من التنبيهات النشطة",
-        "disposition_section_title": "✍️ قرار المراجعة المحاسبية للفاتورة (Audit Disposition)",
-        "disposition_status_label": "حالة قرار المراجعة",
-        "disposition_note_label": "ملاحظة / تبرير المحاسب",
-        "disposition_note_placeholder": "أدخل مبرر الاعتماد أو سبب التجميد/الاستبعاد (مثل: تم التحقق من العقد ومحضر الاستلام)...",
-        "save_disposition_btn": "💾 حفظ قرار المراجعة وإغلاق/تحديث الحالة",
-        "disposition_saved_success": "تم حفظ قرار المراجعة ({status}) للفاتورة بنجاح.",
-        "status_PENDING": "قيد المراجعة (PENDING)",
-        "status_APPROVED": "معتمدة ومبررة (APPROVED)",
-        "status_FLAGGED": "معلّقة للتحقيق (FLAGGED)",
-        "status_DISMISSED": "تنبيه مستبعد / مبرر (DISMISSED)",
-        "inspect_invoice_key": "فحص البنود وملاحظات التدقيق لرمز الفاتورة",
-        "original_doc_section": "📎 المستند الأصلي المرفق (Original Document)",
-        "download_original_btn": "📥 تحميل المستند الأصلي ({filename})",
-        "original_doc_missing_warn": "ℹ️ المستند الأصلي لهذه الفاتورة لم يعد متوفراً في التخزين المؤقت للخادم (قد يكون تم مسحه بعد إعادة تشغيل الحاوية السحابية).",
-        "audit_notes_prefix": "ملاحظات التدقيق",
-        "line_items_deviation": "تفاصيل البنود وانحراف الأسعار",
-        "section_exports": "3. تصدير التقارير النظيفة",
-        "export_csv": "⬇️ تحميل CSV",
-        "export_excel": "⬇️ تحميل Excel (.xlsx)",
-        "export_json": "⬇️ تحميل JSON",
-        "reset_defaults_btn": "🔄 استعادة الإعدادات الافتراضية",
-        "reset_defaults_done": "تمت استعادة جميع العتبات والأوزان الافتراضية.",
-        "risk_LOW": "منخفض (LOW)",
-        "risk_MEDIUM": "متوسط (MEDIUM)",
-        "risk_HIGH": "مرتفع (HIGH)",
-        "rule_ARITHMETIC_MISMATCH": "عدم تطابق حسابي",
-        "rule_PRICE_SPIKE": "قفزة سعرية غير مبررة",
-        "rule_NEAR_DUPLICATE_INVOICE": "فاتورة شبه مكررة",
-        "rule_SPLIT_INVOICE_PATTERN": "نمط تجزئة الفواتير",
-        "rule_HIGH_RISK_RED_FLAGS": "مؤشرات احتيال عالية الخطورة",
-        "rule_THIRD_PARTY_OR_OFFSHORE_PAYEE": "دفع لطرف ثالث أو حساب خارجي (Offshore)",
-        "rule_ROUND_HIGH_VALUE_TOTAL": "مبلغ إجمالي كبير ومستدير",
-        "rule_NIF_MISMATCH": "تعارض المعرف الجبائي (NIF)",
-        "rule_INVALID_NIF_FORMAT": "صيغة معرف جبائي (NIF) غير صالحة",
-        "rule_BANK_ACCOUNT_CHANGED": "تغيّر الحساب البنكي للمورّد",
-        "rule_NON_POSITIVE_GRAND_TOTAL": "مبلغ إجمالي صفري أو سالب",
-        "rule_FUTURE_ISSUE_DATE": "تاريخ إصدار غير واقعي (مستقبلي)",
-        "rule_LOW_EXTRACTION_CONFIDENCE": "انخفاض ثقة القراءة الآلية (NEEDS_HUMAN_REVIEW)",
-        "rule_PO_PRICE_MISMATCH": "تجاوز سعر الوحدة لأمر الشراء (PO_PRICE_MISMATCH)",
-        "rule_PO_QTY_EXCEEDED": "تجاوز الكمية المفوترة لأمر الشراء (PO_QTY_EXCEEDED)",
-        "rule_UNAPPROVED_ITEM": "بند غير مدرج في أمر الشراء (UNAPPROVED_ITEM)",
-        "rule_VENDOR_VOLUME_SPIKE": "قفزة قيمة الفاتورة عن متوسط المورّد التاريخي (VENDOR_VOLUME_SPIKE)",
-        "desc_ARITHMETIC_MISMATCH": "عدم تطابق ناتج (الكمية × سعر الوحدة) مع إجمالي البند.",
-        "desc_PRICE_SPIKE": "تجاوز سعر الوحدة لمتوسط الأسعار التاريخية لنفس المورّد.",
-        "desc_NEAR_DUPLICATE_INVOICE": "وجود فاتورة أخرى لنفس المورّد بمبلغ متقارب جداً.",
         "desc_SPLIT_INVOICE_PATTERN": "تعدد الفواتير الصادرة من نفس المورّد للبقاء دون سقف الاعتماد المالي.",
         "desc_HIGH_RISK_RED_FLAGS": "ورود مؤشرات في وصف البنود أو الشروط تستدعي التدقيق.",
         "desc_THIRD_PARTY_OR_OFFSHORE_PAYEE": "توجيه السداد إلى مستفيد يختلف عن المورّد الأصلي أو إلى حسابات خارجية.",
@@ -401,7 +305,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "desc_INVALID_NIF_FORMAT": "الرقم الضريبي المسجل لا يطابق الصيغة النظامية المعتمدة.",
         "desc_BANK_ACCOUNT_CHANGED": "تغيّر رقم الحساب البنكي مقارنة ببيانات السداد السابقة للمورّد.",
         "desc_NON_POSITIVE_GRAND_TOTAL": "المبلغ الإجمالي للفاتورة يساوي صفراً أو يحمل قيمة سالبة.",
-        "desc_FUTURE_ISSUE_DATE": "تاريخ إصدار الفاتورة يتعدى التاريخ الحالي.",
+        "desc_FUTURE_ISSUE_DATE": "تاريخ إصدار الفاتورة يتعدى التاريخ الحالي أو غير صالح تقويمياً.",
         "desc_LOW_EXTRACTION_CONFIDENCE": "نقص في أحد الحقول الأساسية أو عدم تطابق مجموع الأسطر مع الإجمالي قبل الضريبة.",
         "desc_PO_PRICE_MISMATCH": "سعر الوحدة المسجّل في الفاتورة يتجاوز السعر المتفق عليه في أمر الشراء.",
         "desc_PO_QTY_EXCEEDED": "الكمية المفوترة تتجاوز الكمية المعتمدة في أمر الشراء المرجعي.",
@@ -480,7 +384,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "kpi_high_risk": "High-Priority Review",
         "kpi_total_discrepancy": "Total Math Variance ({currency})",
         "vat_audit_warning": "⚠️ VAT Alert: {count} invoice(s) show a VAT amount deviating from the configured {vat}% standard rate.",
-        "future_date_warning": "📅 Date Validity Alert: {count} invoice(s) have a future issue date beyond today ({today}).",
+        "future_date_warning": "📅 Date Validity Alert: {count} invoice(s) have a distorted or future issue date beyond today ({today}).",
         "human_review_warning": "🔍 Human Review Required (NEEDS_HUMAN_REVIEW): {count} invoice(s) scored below {threshold}% extraction confidence due to missing or suspect OCR fields.",
         "vendor_spike_warning": "📈 Vendor Behavioral Spike (VENDOR_VOLUME_SPIKE): {count} invoice(s) exceeded multiples of the vendor's historical average invoice amount.",
         "vendor_behavioral_section": "🧠 Vendor Behavioral Profiling (Star Schema Analytics)",
@@ -525,7 +429,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "rule_INVALID_NIF_FORMAT": "Invalid Tax ID Format",
         "rule_BANK_ACCOUNT_CHANGED": "Vendor Bank Account Changed",
         "rule_NON_POSITIVE_GRAND_TOTAL": "Zero or Negative Invoice Total",
-        "rule_FUTURE_ISSUE_DATE": "Unrealistic Future Issue Date",
+        "rule_FUTURE_ISSUE_DATE": "Unrealistic Future / Invalid Issue Date",
         "rule_LOW_EXTRACTION_CONFIDENCE": "Low Extraction Confidence (NEEDS_HUMAN_REVIEW)",
         "rule_PO_PRICE_MISMATCH": "PO Unit Price Mismatch (PO_PRICE_MISMATCH)",
         "rule_PO_QTY_EXCEEDED": "PO Quantity Exceeded (PO_QTY_EXCEEDED)",
@@ -542,7 +446,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "desc_INVALID_NIF_FORMAT": "Tax registration number does not follow standard format.",
         "desc_BANK_ACCOUNT_CHANGED": "Vendor bank account details changed compared to prior invoices.",
         "desc_NON_POSITIVE_GRAND_TOTAL": "Invoice grand total is zero or negative.",
-        "desc_FUTURE_ISSUE_DATE": "Invoice issue date exceeds today's date.",
+        "desc_FUTURE_ISSUE_DATE": "Invoice issue date is distorted or exceeds today's date.",
         "desc_LOW_EXTRACTION_CONFIDENCE": "Missing core fields or mismatch between line items sum and subtotal.",
         "desc_PO_PRICE_MISMATCH": "Invoiced unit price exceeds the price agreed in the reference Purchase Order.",
         "desc_PO_QTY_EXCEEDED": "Invoiced quantity exceeds the authorized quantity in the reference PO.",
@@ -621,7 +525,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "kpi_high_risk": "Révision Prioritaire",
         "kpi_total_discrepancy": "Écart Arithmétique Total ({currency})",
         "vat_audit_warning": "⚠️ Alerte TVA : {count} facture(s) présentent un montant de TVA s'écartant du taux standard de {vat}%.",
-        "future_date_warning": "📅 Alerte Validité de Date : {count} facture(s) portent une date d'émission future dépassant aujourd'hui ({today}).",
+        "future_date_warning": "📅 Alerte Validité de Date : {count} facture(s) portent une date d'émission invalide ou future dépassant aujourd'hui ({today}).",
         "human_review_warning": "🔍 Révision Humaine Requise (NEEDS_HUMAN_REVIEW) : {count} facture(s) ont un score de confiance inférieur à {threshold}%.",
         "vendor_spike_warning": "📈 Pic Comportemental Fournisseur (VENDOR_VOLUME_SPIKE) : {count} facture(s) dépassent plusieurs fois la moyenne historique.",
         "vendor_behavioral_section": "🧠 Profilage Comportemental des Fournisseurs (Star Schema)",
@@ -666,7 +570,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "rule_INVALID_NIF_FORMAT": "Format d'identifiant fiscal invalide",
         "rule_BANK_ACCOUNT_CHANGED": "Changement de coordonnées bancaires",
         "rule_NON_POSITIVE_GRAND_TOTAL": "Total facture nul ou négatif",
-        "rule_FUTURE_ISSUE_DATE": "Date d'émission future irréaliste",
+        "rule_FUTURE_ISSUE_DATE": "Date d'émission future / invalide",
         "rule_LOW_EXTRACTION_CONFIDENCE": "Confiance d'extraction faible (NEEDS_HUMAN_REVIEW)",
         "rule_PO_PRICE_MISMATCH": "Écart de prix vs BC (PO_PRICE_MISMATCH)",
         "rule_PO_QTY_EXCEEDED": "Quantité dépassée vs BC (PO_QTY_EXCEEDED)",
@@ -683,7 +587,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "desc_INVALID_NIF_FORMAT": "L'identifiant fiscal ne respecte pas le format réglementaire attendu.",
         "desc_BANK_ACCOUNT_CHANGED": "Les coordonnées bancaires ont changé par rapport aux factures précédentes.",
         "desc_NON_POSITIVE_GRAND_TOTAL": "Le montant total TTC est nul ou négatif.",
-        "desc_FUTURE_ISSUE_DATE": "La date d'émission dépasse la date du jour.",
+        "desc_FUTURE_ISSUE_DATE": "La date d'émission est invalide ou dépasse la date du jour.",
         "desc_LOW_EXTRACTION_CONFIDENCE": "Champs obligatoires manquants ou écart entre la somme des lignes et le montant HT.",
         "desc_PO_PRICE_MISMATCH": "Le prix unitaire facturé dépasse le prix convenu dans le bon de commande.",
         "desc_PO_QTY_EXCEEDED": "La quantité facturée dépasse la quantité autorisée dans le bon de commande.",
@@ -1206,19 +1110,30 @@ def _call_with_optional_plan_tier(func, *args, plan_tier: str | None = None, **k
 
 
 def evaluate_issue_date_realism(invoice, lang: str = "ar") -> tuple[bool, str]:
-    """Check if the extracted invoice issue/invoice date is in the future beyond today."""
+    """Check if the extracted invoice issue/invoice date is distorted or in the future beyond today."""
+    raw_invalid = getattr(invoice, "raw_invalid_issue_date", None)
     raw_dt = getattr(invoice, "issue_date", None) or getattr(invoice, "invoice_date", None)
+    inv_num = str(getattr(invoice, "invoice_number", "") or "N/A")
+
+    if raw_invalid:
+        if lang == "ar":
+            return True, f"الفاتورة ({inv_num}): تاريخ الإصدار المسجّل ({raw_invalid}) غير صالح تقويمياً (تاريخ مشوّه)."
+        if lang == "fr":
+            return True, f"Facture ({inv_num}) : la date d'émission ({raw_invalid}) est calendairement invalide."
+        return True, f"Invoice ({inv_num}): issue date ({raw_invalid}) is an invalid calendar date."
+
     if not raw_dt:
         return False, ""
     parsed_dt = pd.to_datetime(raw_dt, errors="coerce")
     if pd.isna(parsed_dt):
-        return False, ""
+        if lang == "ar":
+            return True, f"الفاتورة ({inv_num}): صيغة تاريخ الإصدار ({raw_dt}) غير صالحة."
+        return True, f"Invoice ({inv_num}): invalid issue date format ({raw_dt})."
     today_dt = date.today()
     if parsed_dt.date() <= today_dt:
         return False, ""
 
     days_ahead = (parsed_dt.date() - today_dt).days
-    inv_num = str(getattr(invoice, "invoice_number", "") or "N/A")
     inv_dt_str = parsed_dt.date().isoformat()
     today_str = today_dt.isoformat()
 
@@ -1240,7 +1155,7 @@ def evaluate_issue_date_realism(invoice, lang: str = "ar") -> tuple[bool, str]:
     return True, msg
 
 
-def enforce_future_date_audit_flag(session, invoice_key: int | None, is_future: bool) -> None:
+def enforce_future_date_audit_flag(session, invoice_key: int | None, is_future: bool, detail_msg: str = "") -> None:
     if not is_future or invoice_key is None:
         return
     record = session.query(FactInvoice).filter(FactInvoice.invoice_key == int(invoice_key)).first()
@@ -1250,7 +1165,7 @@ def enforce_future_date_audit_flag(session, invoice_key: int | None, is_future: 
     record.risk_score = min(100.0, max(current_score + 35.0, 75.0))
     record.risk_level = "HIGH"
     existing_notes = str(getattr(record, "summary_notes", "") or "").strip()
-    flag_note = "Future issue date exceeds current date."
+    flag_note = detail_msg or "Future or invalid issue date detected."
     if flag_note not in existing_notes:
         record.summary_notes = f"{existing_notes} | {flag_note}".strip(" |")
     session.commit()
@@ -1662,7 +1577,6 @@ def main() -> None:
             with SessionLocal() as session:
                 existing_invoice_count = session.query(FactInvoice).count()
 
-                # Backend + UI Entitlement Guard for upload batch count, extensions & quota
                 enforce_upload_entitlements(
                     plan_tier=current_plan_tier,
                     filenames=[u.name for u in uploaded_files],
@@ -1703,7 +1617,6 @@ def main() -> None:
                         t("processing_file", lang, current=file_idx, total=total_files, filename=uploaded.name)
                     )
                     try:
-                        # Re-verify quota dynamically inside batch loop
                         current_total_in_db = session.query(FactInvoice).count()
                         enforce_upload_entitlements(
                             plan_tier=current_plan_tier,
@@ -1770,7 +1683,7 @@ def main() -> None:
                                     res["needs_human_review"] = True
                                     review_warnings.append(f"{uploaded.name}: {conf_report.arabic_summary}")
                             if is_future_dt and isinstance(res, dict):
-                                enforce_future_date_audit_flag(session, res.get("invoice_key"), True)
+                                enforce_future_date_audit_flag(session, res.get("invoice_key"), True, detail_msg=dt_warn)
                                 res["risk_level"] = "HIGH"
                                 res["future_issue_date_alert"] = dt_warn
                             if isinstance(res, dict) and plan_policy.allow_vendor_profiling:
@@ -1875,7 +1788,7 @@ def main() -> None:
                                             f"{uploaded.name} (#{idx}): {conf_report.arabic_summary}"
                                         )
                                 if is_future_dt and isinstance(res, dict):
-                                    enforce_future_date_audit_flag(session, res.get("invoice_key"), True)
+                                    enforce_future_date_audit_flag(session, res.get("invoice_key"), True, detail_msg=dt_warn)
                                     res["risk_level"] = "HIGH"
                                     res["future_issue_date_alert"] = dt_warn
                                 if isinstance(res, dict) and plan_policy.allow_vendor_profiling:
