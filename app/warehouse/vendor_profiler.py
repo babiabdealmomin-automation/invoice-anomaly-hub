@@ -1,4 +1,4 @@
-"""
+﻿"""
 Vendor Behavioral Profiling Engine (Star Schema Analytical Layer).
 Analyzes longitudinal vendor transaction history across fact_invoices and
 dim_vendors to compute:
