@@ -1,108 +1,42 @@
-# Invoice Spend & Anomaly Intelligence Hub
-
-[![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-Interactive%20UI-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
-[![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-Star%20Schema-D71F00)](https://www.sqlalchemy.org/)
-[![Gemini File API](https://img.shields.io/badge/Google%20Gemini-File%20API-4285F4?logo=googlegemini&logoColor=white)](https://ai.google.dev/)
-[![Pytest](https://img.shields.io/badge/Tests-Pytest-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
-
-منظومة تحليل وتدقيق فواتير ومصروفات مبنية على **Python 3.14** و **Streamlit** و **SQLAlchemy / SQLite** و **Google Gemini File API**، تجمع بين الاستخراج المباشر للمستندات (`PDF`، `CSV`، `XLSX`)، والتدقيق الحسابي الحتمي، وكشف الأنماط الشاذة ومؤشرات المخاطر العالية، وتخزين البيانات في مستودع تحليلي بمخطط نجمة (`Star Schema`) جاهز للتصدير والربط ضمن **BABI.AI**.
-
----
-
-## نظرة عامة على المعمارية
-
-ينقسم المشروع إلى أربع طبقات معيارية واضحة لتسهيل الصيانة والاختبار والتوسع:
-
-| الطبقة | المسار | الدور الوظيفي |
-| :--- | :--- | :--- |
-| **الاستخراج (`Extraction`)** | `app/extraction/` | قراءة الفواتير بصيغة `PDF` مباشرة عبر `Gemini File API`، واستيراد ملفات `CSV` و `XLSX` وتجميع البنود حسب الفاتورة والمورّد، وحساب `SHA-256` لمنع التكرار الحرفي. |
-| **الذكاء والتدقيق (`Intelligence`)** | `app/intelligence/audit_engine.py` | محرك تدقيق حسابي حتمي وتقييم للمخاطر (`0–100`) وتصنيفها (`LOW` / `MEDIUM` / `HIGH`) وفق أوزان قابلة للتخصيص أو التعطيل. |
-| **المستودع (`Warehouse`)** | `app/warehouse/` | نماذج `SQLAlchemy` ومستودع البيانات بمخطط نجمة (`dim_vendors`، `dim_dates`، `fact_invoices`، `fact_invoice_lines`) مع استعلامات تحليلية وإعادة تهيئة آمنة. |
-| **الواجهة (`UI`)** | `app/ui/streamlit_app.py` | لوحة تحكم تفاعلية لإدارة العتبات، وتخصيص أوزان القواعد، وإعادة تهيئة المستودع، واستعراض المؤشرات والبنود، وتصدير التقارير (`CSV`، `XLSX`، `JSON`). |
-
----
-
-## قواعد التدقيق ومؤشرات المخاطر
-
-يطبّق المحرك فحصاً حسابياً صارماً (`quantity * unit_price = line_total` ومطابقة `Subtotal` والضرائب والخصومات مع `Grand Total`) إلى جانب قواعد كشف الشذوذ والمخاطر:
-
-- **`ARITHMETIC_MISMATCH`:** رصد أي فرق حسابي في بنود الفاتورة أو الإجماليات.
-- **`PRICE_SPIKE`:** اكتشاف ارتفاع سعر الوحدة عن المتوسط التاريخي لنفس المورّد بنسبة تتجاوز العتبة المحددة (`Price Spike Threshold %`).
-- **`NEAR_DUPLICATE_INVOICE`:** رصد فواتير متقاربة في المبلغ والتاريخ لنفس المورّد ضمن النافذة الزمنية المحددة.
-- **`SPLIT_INVOICE_PATTERN`:** رصد احتمالية تجزئة الفواتير ضمن سقف المشتريات المعتمد (`Procurement Threshold`) خلال النافذة الزمنية.
-- **`HIGH_RISK_RED_FLAGS`:** رصد المؤشرات النصية عالية الخطورة في البنود أو الشروط (مثل غياب السندات/الأوامر، أو التعيينات العامة، أو الاستعجال غير المبرر).
-- **`THIRD_PARTY_OR_OFFSHORE_PAYEE`:** تنبيه الدفع لطرف ثالث أو حسابات/جهات `Offshore` أو مناطق حرة.
-- **`ROUND_HIGH_VALUE_TOTAL`:** رصد المبالغ الإجمالية الكبيرة المستديرة.
-- **`NIF_MISMATCH` / `INVALID_NIF_FORMAT` / `BANK_ACCOUNT_CHANGED`:** التحقق من صيغة المعرف الجبائي (`NIF`) وتغيّر المعرف أو الحساب البنكي للمورّد.
-
----
-
-## هيكل المستودع
-
-```text
-invoice-anomaly-hub/
-├── app/
-│   ├── config.py
-│   ├── schemas.py
-│   ├── extraction/
-│   │   ├── ai_parser.py
-│   │   ├── pdf_reader.py
-│   │   └── tabular_importer.py
-│   ├── intelligence/
-│   │   └── audit_engine.py
-│   ├── ui/
-│   │   └── streamlit_app.py
-│   └── warehouse/
-│       ├── models.py
-│       └── repository.py
-├── tests/
-│   └── test_engine.py
-├── .env.example
-├── .gitignore
-├── README.md
-└── requirements.txt
-```
-
----
-
-## الإعداد والتشغيل
-
-### 1. إعداد متغيرات البيئة
-انسخ ملف `.env.example` إلى `.env` وحدّث القيم حسب بيئتك:
-
-```powershell
-Set-Location -Path "C:\projects\invoice-anomaly-hub"
-Copy-Item .env.example .env
-```
-
-المتغيرات المعتمدة في `.env.example`:
-- `GEMINI_API_KEY`: مفتاح واجهة `Google Gemini API` لمعالجة ملفات `PDF`.
-- `GEMINI_MODEL`: نموذج `Gemini` المعتمد للاستخراج.
-- `DATABASE_URL`: مسار قاعدة بيانات `SQLite` (الافتراضي: `sqlite:///./data/anomaly_hub.db`).
-- `PRICE_SPIKE_THRESHOLD_PCT`: النسبة المئوية الافتراضية لقفزات الأسعار (الافتراضي: `25.0`).
-- `NEAR_DUPLICATE_DAYS`: النافذة الزمنية بالأيام للفواتير شبه المكررة وتجزئة الفواتير (الافتراضي: `7`).
-- `PROCUREMENT_THRESHOLD`: سقف المشتريات المرجعي بالدينار الجزائري (الافتراضي: `3500000.0`).
-
-### 2. تشغيل اختبارات الوحدة (`Pytest`)
-
-```powershell
-Set-Location -Path "C:\projects\invoice-anomaly-hub"
-$env:PYTHONPATH = "C:\projects\invoice-anomaly-hub"
-& "C:\Python314\python.exe" -m pytest -v
-```
-
-### 3. تشغيل لوحة التحكم (`Streamlit`)
-
-```powershell
-Set-Location -Path "C:\projects\invoice-anomaly-hub"
-$env:PYTHONPATH = "C:\projects\invoice-anomaly-hub"
-& "C:\Python314\python.exe" -m streamlit run app\ui\streamlit_app.py
-```
-
----
-
-## التكامل مع BABI.AI
-
-يُعد هذا المشروع أحد مشاريع **BABI.AI** في مجال هندسة البيانات وتحليل المخاطر المالية، ويمكن ربطه مباشرة عبر المستودع:
-`https://github.com/babiabdealmomin-automation/invoice-anomaly-hub`
+مدقّق الفواتير الذكي v.01 BETA | Invoice Spend & Anomaly Intelligence Hub
+​<p align="center">
+<a href="https://invoice-anomaly-app-c99gv24hve7tmgauozbapp3.streamlit.app/"><strong>🚀 Live Application / الرابط الحي للتطبيق</strong></a> •
+<a href="#-النسخة-العربية"><strong>🇩🇿 النسخة العربية</strong></a> •
+<a href="#-english-version"><strong>🇬🇧 English Version</strong></a>
+</p>
+​<a id="-النسخة-العربية"></a>
+​🇩🇿 النسخة العربية — مدقّق الفواتير الذكي v.01 BETA
+​🔗 رابط التجربة الحية على Streamlit Cloud:
+https://invoice-anomaly-app-c99gv24hve7tmgauozbapp3.streamlit.app/
+​منظومة متكاملة لتحليل وتدقيق الفواتير وكشف الشذوذ المالي والاحتيال، مبنية على Python 3.14 و Streamlit و SQLAlchemy / SQLite (Star Schema) و Google Gemini File API. تجمع المنصة بين الاستخراج الذكي للمستندات متعددة اللغات (PDF، CSV، XLSX باللغات العربية والفرنسية والإنجليزية)، والتدقيق الحسابي الحتمي (Zero-Trust Deterministic Audit)، والمطابقة الثنائية مع أوامر الشراء (2-Way PO Matching)، وتحليل السلوك التاريخي للمورّدين (Vendor Behavioral Profiling)، مع عزل وتشفير كامل لبيانات كل مستخدم أو مساحة عمل.
+​أبرز المزايا والقدرات المعمارية
+​🤖 استخراج ذكي مع تقييم الثقة (Extraction & Confidence Scorer):
+​قراءة مباشرة لملفات PDF (بما فيها المستندات الممسوحة ضوئياً باللغة العربية والفرنسية والإنجليزية) عبر Google Gemini File API وفق مخططات صارمة (Pydantic).
+​استيراد دفعي لملفات CSV و XLSX وتجميع البنود تلقائياً حسب الفاتورة والمورّد.
+​حساب درجة ثقة الاستخراج (0%–100%) ووسم الفواتير منخفضة الثقة بـ NEEDS_HUMAN_REVIEW.
+​منع التكرار الحرفي عبر بصمة SHA-256 لحماية المستودع وتوفير استهلاك API.
+​⚖️ محرك التدقيق الحتمي وكشف المخاطر (Deterministic Audit & Fraud Engine):
+​تدقيق حسابي صارم لكل بند (Quantity × Unit Price = Line Total) ومطابقة المجموع الفرعي والضرائب (VAT) والخصومات مع الإجمالي النهائي.
+​17 قاعدة رقابية قابلة للتخصيص والوزن (0–60):
+​ARITHMETIC_MISMATCH (عدم التطابق الحسابي)
+​PRICE_SPIKE (قفزة سعر الوحدة مقارنة بمتوسط المورّد التاريخي)
+​NEAR_DUPLICATE_INVOICE (الفواتير شبه المكررة ضمن نافذة زمنية)
+​SPLIT_INVOICE_PATTERN (تجزئة المشتريات للبقاء تحت سقف الاعتماد المالي المباشر)
+​PO_PRICE_MISMATCH / PO_QTY_EXCEEDED / UNAPPROVED_ITEM (المطابقة الثنائية مع أمر الشراء أو عرض السعر 2-Way PO Matching)
+​VENDOR_VOLUME_SPIKE (تضاعف قيمة الفاتورة عن المتوسط التاريخي للمورّد عبر مخطط النجمة)
+​NIF_MISMATCH / INVALID_NIF_FORMAT / BANK_ACCOUNT_CHANGED (تدقيق المعرّف الجبائي والحساب البنكي)
+​FUTURE_ISSUE_DATE / NON_POSITIVE_GRAND_TOTAL / ROUND_HIGH_VALUE_TOTAL / THIRD_PARTY_OR_OFFSHORE_PAYEE / HIGH_RISK_RED_FLAGS / LOW_EXTRACTION_CONFIDENCE.
+​🔐 عزل الجلسات والتشفير (Zero-Trust Isolation & Encryption at Rest):
+​عزل الجلسات ومساحات العمل: قاعدة بيانات مستقلة لكل جلسة زائر (Isolated Session) أو مساحة عمل محمية بكلمة مرور (Named Workspace).
+​تشفير البيانات والمرفقات: تشفير المستندات الأصلية المرفقة (PDF/CSV/XLSX) وملاحظات المحاسب باستخدام Fernet (AES-128-CBC + HMAC-SHA256) بمفتاح مشتق لكل مساحة عمل (PBKDF2-HMAC-SHA256) اعتماداً على WORKSPACE_MASTER_KEY.
+​💳 نظام إدارة الباقات والصلاحيات (Starter / Pro / Enterprise):
+​تحكم مركزي في حدود الرفع، صيغ الاستيراد والتصدير، مطابقة أوامر الشراء، وتحليل سلوك المورّدين على مستوى الواجهة والطبقات الخلفية معاً.
+​📊 مستودع تحليلي وتقارير تنفيذية (Star Schema & Executive Exports):
+​تخزين منظم وفق مخطط النجمة (dim_vendors, dim_dates, fact_invoices, fact_invoice_lines) مع تفعيل وضع SQLite WAL لمنع تعارض الكتابة.
+​تصدير تقارير نظيفة بصيغ Excel (.xlsx) المنسّق تلقائياً (Summary + Invoices)، و CSV، و JSON، مع إمكانية تسجيل قرار المراجعة المحاسبية (APPROVED, FLAGGED, DISMISSED, PENDING).
+​<a id="-english-version"></a>
+​🇬🇧 English Version — Invoice Spend & Anomaly Intelligence Hub v.01 BETA
+​🔗 Live Streamlit Cloud Deployment:
+https://invoice-anomaly-app-c99gv24hve7tmgauozbapp3.streamlit.app/
+​An end-to-end multilingual invoice auditing, spend analytics, and fraud detection platform built with Python 3.14, Streamlit, SQLAlchemy / SQLite (Star Schema), and Google Gemini File API. The system combines native multi-format document extraction (PDF, CSV, XLSX across Arabic, French, and English), deterministic arithmetic verification, 2-Way Purchase Order (PO) matching, longitudinal vendor behavioral profiling, and isolated workspace encryption.
+​System Architecture
