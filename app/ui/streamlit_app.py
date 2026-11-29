@@ -1710,7 +1710,7 @@ def main() -> None:
                                         vendor_spike_warnings.append(
                                             f"{uploaded.name} ({v_spike.vendor_name}): {v_spike.current_invoice_amount:,.2f} مقابل المتوسط التاريخي {v_spike.historical_avg_invoice:,.2f} ({v_spike.spike_multiple:.1f}x)"
                                         )
-                                except PlanEntitlementError:
+                                except Exception:
                                     pass
                             if po_ref_items and isinstance(res, dict):
                                 enforce_po_matching_entitlement(current_plan_tier)
@@ -1814,7 +1814,7 @@ def main() -> None:
                                             vendor_spike_warnings.append(
                                                 f"{uploaded.name} (#{idx}) ({v_spike.vendor_name}): {v_spike.current_invoice_amount:,.2f} مقابل المتوسط التاريخي {v_spike.historical_avg_invoice:,.2f} ({v_spike.spike_multiple:.1f}x)"
                                             )
-                                    except PlanEntitlementError:
+                                    except Exception:
                                         pass
                                 if po_ref_items and isinstance(res, dict):
                                     enforce_po_matching_entitlement(current_plan_tier)

@@ -87,80 +87,84 @@ def _query_vendor_historical_rows(
     Star Schema query joining fact_invoices with dim_vendors and dim_dates,
     inspecting exact column names in each table to prevent 'no such column' errors.
     """
-    fact_rows = conn_or_session.execute(text("PRAGMA table_info(fact_invoices);")).fetchall()
-    fact_cols = {str(r[1]).lower() for r in fact_rows}
-    if not fact_cols:
-        return []
-
-    dv_rows = conn_or_session.execute(text("PRAGMA table_info(dim_vendors);")).fetchall()
-    dv_cols = {str(r[1]).lower() for r in dv_rows}
-
-    dd_rows = conn_or_session.execute(text("PRAGMA table_info(dim_dates);")).fetchall()
-    dd_cols = {str(r[1]).lower() for r in dd_rows}
-
-    vendor_candidates: List[str] = []
-    join_vendor = ""
-    if dv_cols and "vendor_key" in fact_cols and "vendor_key" in dv_cols:
-        join_vendor = "LEFT JOIN dim_vendors dv ON fi.vendor_key = dv.vendor_key"
-        for cand in ("canonical_name", "vendor_name", "name", "supplier_name"):
-            if cand in dv_cols:
-                vendor_candidates.append(f"dv.{cand}")
-                break
-
-    for cand in ("vendor_name", "canonical_name", "supplier_name", "name"):
-        if cand in fact_cols:
-            vendor_candidates.append(f"fi.{cand}")
-            break
-
-    vendor_expr = f"COALESCE({', '.join(vendor_candidates)}, 'Unknown')" if vendor_candidates else "'Unknown'"
-
-    date_candidates: List[str] = []
-    join_date = ""
-    for cand in ("invoice_date", "issue_date", "created_at"):
-        if cand in fact_cols:
-            date_candidates.append(f"fi.{cand}")
-
-    if dd_cols and "date_key" in fact_cols and "date_key" in dd_cols:
-        join_date = "LEFT JOIN dim_dates dd ON fi.date_key = dd.date_key"
-        for cand in ("full_date", "date_value", "calendar_date", "invoice_date"):
-            if cand in dd_cols:
-                date_candidates.append(f"dd.{cand}")
-                break
-
-    date_expr = f"COALESCE({', '.join(date_candidates)})" if date_candidates else "NULL"
-
-    where_clauses = ["fi.grand_total_amount IS NOT NULL", "fi.grand_total_amount > 0"]
-    params: Dict[str, Any] = {}
-
-    if vendor_name:
-        where_clauses.append(f"LOWER(TRIM({vendor_expr})) = LOWER(TRIM(:v_name))")
-        params["v_name"] = vendor_name
-
-    if exclude_invoice_key is not None and "invoice_key" in fact_cols:
-        where_clauses.append("fi.invoice_key != :excl_key")
-        params["excl_key"] = int(exclude_invoice_key)
-
-    sql = text(
-        f"""
-        SELECT
-            {vendor_expr} AS vendor_name,
-            fi.grand_total_amount AS grand_total_amount,
-            {date_expr} AS invoice_date
-        FROM fact_invoices fi
-        {join_vendor}
-        {join_date}
     try:
+        fact_rows = conn_or_session.execute(text("PRAGMA table_info(fact_invoices);")).fetchall()
+        fact_cols = {str(r[1]).lower() for r in fact_rows}
+        if not fact_cols:
+            return []
+
+        dv_rows = conn_or_session.execute(text("PRAGMA table_info(dim_vendors);")).fetchall()
+        dv_cols = {str(r[1]).lower() for r in dv_rows}
+
+        dd_rows = conn_or_session.execute(text("PRAGMA table_info(dim_dates);")).fetchall()
+        dd_cols = {str(r[1]).lower() for r in dd_rows}
+
+        vendor_candidates: List[str] = []
+        join_vendor = ""
+        if dv_cols and "vendor_key" in fact_cols and "vendor_key" in dv_cols:
+            join_vendor = "LEFT JOIN dim_vendors dv ON fi.vendor_key = dv.vendor_key"
+            for cand in ("canonical_name", "vendor_name", "name", "supplier_name"):
+                if cand in dv_cols:
+                    vendor_candidates.append(f"dv.{cand}")
+                    break
+
+        for cand in ("vendor_name", "canonical_name", "supplier_name", "name"):
+            if cand in fact_cols:
+                vendor_candidates.append(f"fi.{cand}")
+                break
+
+        vendor_expr = f"COALESCE({', '.join(vendor_candidates)}, 'Unknown')" if vendor_candidates else "'Unknown'"
+
+        date_candidates: List[str] = []
+        join_date = ""
+        for cand in ("invoice_date", "issue_date", "created_at"):
+            if cand in fact_cols:
+                date_candidates.append(f"fi.{cand}")
+
+        if dd_cols and "date_key" in fact_cols and "date_key" in dd_cols:
+            join_date = "LEFT JOIN dim_dates dd ON fi.date_key = dd.date_key"
+            for cand in ("full_date", "date_value", "calendar_date", "invoice_date"):
+                if cand in dd_cols:
+                    date_candidates.append(f"dd.{cand}")
+                    break
+
+        date_expr = f"COALESCE({', '.join(date_candidates)})" if date_candidates else "NULL"
+
+        where_clauses = ["fi.grand_total_amount IS NOT NULL", "fi.grand_total_amount > 0"]
+        params: Dict[str, Any] = {}
+
+        if vendor_name:
+            where_clauses.append(f"LOWER(TRIM({vendor_expr})) = LOWER(TRIM(:v_name))")
+            params["v_name"] = vendor_name
+
+        if exclude_invoice_key is not None and "invoice_key" in fact_cols:
+            where_clauses.append("fi.invoice_key != :excl_key")
+            params["excl_key"] = int(exclude_invoice_key)
+
+        where_sql = " AND ".join(where_clauses)
+        sql = text(
+            f"""
+            SELECT
+                {vendor_expr} AS vendor_name,
+                fi.grand_total_amount AS grand_total_amount,
+                {date_expr} AS invoice_date
+            FROM fact_invoices fi
+            {join_vendor}
+            {join_date}
+            WHERE {where_sql};
+            """
+        )
         rows = conn_or_session.execute(sql, params).fetchall()
+        return [
+            {
+                "vendor_name": str(r[0] or "Unknown").strip(),
+                "grand_total_amount": float(r[1] or 0.0),
+                "invoice_date": r[2],
+            }
+            for r in rows
+        ]
     except Exception:
         return []
-    return [
-        {
-            "vendor_name": str(r[0] or "Unknown").strip(),
-            "grand_total_amount": float(r[1] or 0.0),
-            "invoice_date": r[2],
-        }
-        for r in rows
-    ]
 
 
 def compute_vendor_behavior_profile(
