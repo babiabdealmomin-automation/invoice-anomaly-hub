@@ -1,42 +1,69 @@
-﻿from datetime import date
-from pydantic import BaseModel, Field
+"""
+Pydantic v2 data contracts for extracted invoices and line items.
+Tolerates malformed/impossible calendar dates (e.g., '2026-12-32') by capturing
+them in `raw_invalid_issue_date` instead of crashing ingestion, so the audit
+engine can flag them for human review.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class ExtractedLineItem(BaseModel):
+    line_number: int = Field(default=1)
+    description: str = Field(default="")
+    quantity: float = Field(default=0.0)
+    unit_price: float = Field(default=0.0)
+    line_total: float = Field(default=0.0)
 
 
 class ExtractedInvoice(BaseModel):
-    vendor_name: str = Field(..., min_length=1)
-    tax_identifier: str | None = None
-    commercial_register: str | None = None
-    bank_account: str | None = None
-    beneficiary_name: str | None = None
-    invoice_number: str = Field(..., min_length=1)
-    issue_date: date
-    currency: str = Field(default="DZD", min_length=2)
-    subtotal_amount: float = 0.0
-    tax_amount: float = 0.0
-    discount_amount: float = 0.0
-    grand_total_amount: float
+    vendor_name: str = Field(default="Unknown Vendor")
+    tax_identifier: Optional[str] = Field(default=None)
+    commercial_register: Optional[str] = Field(default=None)
+    bank_account: Optional[str] = Field(default=None)
+    invoice_number: str = Field(default="N/A")
+    issue_date: Optional[date] = Field(default=None)
+    due_date: Optional[date] = Field(default=None)
+    raw_invalid_issue_date: Optional[str] = Field(default=None)
+    currency: str = Field(default="DZD")
+    subtotal_amount: float = Field(default=0.0)
+    tax_amount: float = Field(default=0.0)
+    discount_amount: float = Field(default=0.0)
+    grand_total_amount: float = Field(default=0.0)
+    notes: Optional[str] = Field(default=None)
+    payment_terms: Optional[str] = Field(default=None)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _capture_raw_invalid_issue_date(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            raw_dt = data.get("issue_date") or data.get("invoice_date")
+            if raw_dt is not None and not isinstance(raw_dt, date):
+                text = str(raw_dt).strip()
+                if text:
+                    try:
+                        date.fromisoformat(text[:10])
+                    except ValueError:
+                        data = dict(data)
+                        data["raw_invalid_issue_date"] = text
+        return data
 
-class AuditedLineResult(BaseModel):
-    line_number: int
-    item_description: str
-    normalized_item: str
-    quantity: float
-    unit_price: float
-    line_total: float
-    expected_line_total: float
-    is_line_valid: bool
-    historical_avg_price: float | None = None
-    price_deviation_pct: float | None = None
-    is_price_anomaly: bool = False
-
-
-class IntelligenceVerdict(BaseModel):
-    audit_status: str
-    expected_total: float
-    discrepancy_amount: float
-    risk_score: int
-    risk_level: str
-    risk_flags: list[str]
-    summary_notes: str
-    lines: list[AuditedLineResult]
+    @field_validator("issue_date", "due_date", mode="before")
+    @classmethod
+    def _parse_lenient_date(cls, value: Any) -> Optional[date]:
+        if value is None or isinstance(value, date):
+            return value
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            # Return None instead of raising ValidationError so distorted/impossible
+            # dates (e.g., '2026-12-32') are audited and flagged rather than rejected.
+            return None
