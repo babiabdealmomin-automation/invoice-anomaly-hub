@@ -1715,15 +1715,30 @@ def main() -> None:
                         created_invoice_keys_for_file: list[int] = []
 
                         if lower_name.endswith(".pdf"):
-                            invoice, lines = parse_invoice_pdf_native(file_bytes, api_key=effective_api_key)
-                            if lines and float(getattr(invoice, "subtotal_amount", 0.0) or 0.0) > 0:
-                                qp_sum = round(sum(float(l.quantity) * float(l.unit_price) for l in lines), 2)
-                                lt_sum = round(sum(float(l.line_total) for l in lines), 2)
-                                sub_amt = float(invoice.subtotal_amount)
-                                gt_amt = float(getattr(invoice, "grand_total_amount", 0.0) or 0.0)
+                            import time as _time
+                            for _attempt in range(3):
+                                try:
+                                    invoice, lines = parse_invoice_pdf_native(file_bytes, api_key=effective_api_key)
+                                    break
+                                except Exception as _api_err:
+                                    if ("503" in str(_api_err) or "UNAVAILABLE" in str(_api_err) or "429" in str(_api_err)) and _attempt < 2:
+                                        _time.sleep(2.0 * (_attempt + 1))
+                                        continue
+                                    raise
+                            sub_amt = float((invoice.get("subtotal_amount") if isinstance(invoice, dict) else getattr(invoice, "subtotal_amount", 0.0)) or 0.0)
+                            gt_amt = float((invoice.get("grand_total_amount") if isinstance(invoice, dict) else getattr(invoice, "grand_total_amount", 0.0)) or 0.0)
+                            if lines and sub_amt > 0:
+                                def _lval(item, key):
+                                    return float((item.get(key) if isinstance(item, dict) else getattr(item, key, 0.0)) or 0.0)
+                                qp_sum = round(sum(_lval(l, "quantity") * _lval(l, "unit_price") for l in lines), 2)
+                                lt_sum = round(sum(_lval(l, "line_total") for l in lines), 2)
                                 if abs(qp_sum - sub_amt) <= 0.05 and abs(lt_sum - gt_amt) <= 0.05 and abs(lt_sum - sub_amt) > 0.05:
                                     for l in lines:
-                                        l.line_total = round(float(l.quantity) * float(l.unit_price), 2)
+                                        new_lt = round(_lval(l, "quantity") * _lval(l, "unit_price"), 2)
+                                        if isinstance(l, dict):
+                                            l["line_total"] = new_lt
+                                        else:
+                                            l.line_total = new_lt
                             conf_report = evaluate_extraction_confidence(
                                 invoice, lines, confidence_threshold=float(confidence_threshold)
                             )
