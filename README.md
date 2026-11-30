@@ -8,7 +8,7 @@
 [![Pytest](https://img.shields.io/badge/Tests-Pytest-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
 
 > **🔗 رابط التجربة الحية على Streamlit Cloud:**  
-> **[https://invoice-anomaly-app-c99gv24hve7tmgauozbapp3.streamlit.app/](https://invoice-anomaly-app-c99gv24hve7tmgauozbapp3.streamlit.app/)**
+> # **[https://invoice-anomaly-app-c99gv24hve7tmgauozbapp3.streamlit.app/](https://invoice-anomaly-app-c99gv24hve7tmgauozbapp3.streamlit.app/)**
 
 منظومة تحليل وتدقيق فواتير ومصروفات مبنية على **Python 3.14** و **Streamlit** و **SQLAlchemy / SQLite** و **Google Gemini File API**، تجمع بين الاستخراج المباشر للمستندات متعددة اللغات (`PDF`، `CSV`، `XLSX` بالعربية والفرنسية والإنجليزية)، والتدقيق الحسابي الحتمي، والمطابقة الثنائية مع أوامر الشراء (`2-Way PO Matching`)، وتحليل السلوك التاريخي للمورّدين (`Vendor Behavioral Profiling`)، وتخزين البيانات في مستودع تحليلي معزول ومشفّر بمخطط نجمة (`Star Schema`) جاهز للتصدير والربط ضمن **BABI.AI**.
 
