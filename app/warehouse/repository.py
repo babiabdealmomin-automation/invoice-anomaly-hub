@@ -388,3 +388,42 @@ def fetch_vendor_spend_dataframe(session: Session) -> pd.DataFrame:
         .reset_index(drop=True)
     )
     return grouped
+
+
+# ---------------------------------------------------------------------------
+# Engine-or-Session Auto-Adapter Wrappers
+# ---------------------------------------------------------------------------
+from sqlalchemy.engine import Engine as _SAEngine
+
+def _as_session(session_or_engine):
+    if isinstance(session_or_engine, _SAEngine):
+        _SL = sessionmaker(bind=session_or_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+        return _SL(), True
+    return session_or_engine, False
+
+_orig_fetch_invoices_df = fetch_invoices_dataframe
+def fetch_invoices_dataframe(session_or_engine) -> pd.DataFrame:
+    sess, owned = _as_session(session_or_engine)
+    try:
+        return _orig_fetch_invoices_df(sess)
+    finally:
+        if owned:
+            sess.close()
+
+_orig_fetch_lines_df = fetch_invoice_lines_dataframe
+def fetch_invoice_lines_dataframe(session_or_engine, invoice_key: Optional[int] = None) -> pd.DataFrame:
+    sess, owned = _as_session(session_or_engine)
+    try:
+        return _orig_fetch_lines_df(sess, invoice_key=invoice_key)
+    finally:
+        if owned:
+            sess.close()
+
+_orig_reset_warehouse = reset_warehouse
+def reset_warehouse(session_or_engine) -> None:
+    sess, owned = _as_session(session_or_engine)
+    try:
+        _orig_reset_warehouse(sess)
+    finally:
+        if owned:
+            sess.close()
