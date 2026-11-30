@@ -74,14 +74,15 @@ def _get_or_create_vendor(session: Session, vendor_name: str, tax_id: Optional[s
         vendor = DimVendor(
             canonical_name=clean_name,
             tax_identifier=tax_id,
-            bank_account=bank_account,
         )
+        if bank_account and hasattr(DimVendor, "bank_account"):
+            vendor.bank_account = bank_account
         session.add(vendor)
         session.flush()
     else:
         if tax_id and not getattr(vendor, "tax_identifier", None):
             vendor.tax_identifier = tax_id
-        if bank_account and not getattr(vendor, "bank_account", None):
+        if bank_account and hasattr(DimVendor, "bank_account") and not getattr(vendor, "bank_account", None):
             vendor.bank_account = bank_account
     return vendor
 
