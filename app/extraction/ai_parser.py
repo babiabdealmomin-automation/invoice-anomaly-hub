@@ -80,7 +80,7 @@ def parse_invoice_pdf_native(file_bytes: bytes, api_key: str | None = None) -> t
         config={"mime_type": "application/pdf"},
     )
     candidate_models = list(
-        dict.fromkeys([settings.GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"])
+        dict.fromkeys([settings.GEMINI_MODEL, "gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"])
     )
     response = None
     last_err = None
