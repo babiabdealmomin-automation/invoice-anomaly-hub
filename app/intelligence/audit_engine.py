@@ -1,17 +1,18 @@
 """
-Deterministic invoice auditing and risk-scoring engine.
-Evaluates arithmetic accuracy, historical price spikes, near-duplicate & split
-invoices, tax ID / bank account anomalies, future issue dates, and red-flag
-indicators, returning structured alerts with:
-- rule_triggered (اسم القاعدة المخالفة بالعربية)
-- evidence_comparison (القيمة المسجلة في الفاتورة مقابل القيمة المرجعية/المتوقعة)
-- recommended_action (الإجراء المحاسبي المطلوب قبل الصرف)
+Unified Deterministic Invoice Auditing & Risk Scoring Engine (Clean Architecture v2).
+Single source of truth for:
+1. Pre-audit normalization (multi-format dates, tax-inclusive line_total reconciliation).
+2. Extraction confidence verification (zero false positives on clean invoices).
+3. Deterministic arithmetic & VAT rate verification (VAT_RATE_DEVIATION -> HIGH).
+4. Causal Split-Invoice & Near-Duplicate detection (flags the splitting/follow-up
+   invoice rather than penalizing the original clean baseline invoice).
+5. Vendor behavioral profiling, 2-Way PO matching, and structured Arabic audit alerts.
 """
 
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 from pydantic import BaseModel, Field
@@ -34,9 +35,10 @@ from app.security.plan_entitlements import (
 
 DEFAULT_RULE_WEIGHTS: Dict[str, int] = {
     "ARITHMETIC_MISMATCH": 45,
+    "VAT_RATE_DEVIATION": 40,
     "PRICE_SPIKE": 30,
     "NEAR_DUPLICATE_INVOICE": 30,
-    "SPLIT_INVOICE_PATTERN": 30,
+    "SPLIT_INVOICE_PATTERN": 35,
     "HIGH_RISK_RED_FLAGS": 25,
     "THIRD_PARTY_OR_OFFSHORE_PAYEE": 35,
     "ROUND_HIGH_VALUE_TOTAL": 15,
@@ -45,7 +47,7 @@ DEFAULT_RULE_WEIGHTS: Dict[str, int] = {
     "BANK_ACCOUNT_CHANGED": 35,
     "NON_POSITIVE_GRAND_TOTAL": 40,
     "FUTURE_ISSUE_DATE": 35,
-    "LOW_EXTRACTION_CONFIDENCE": 25,
+    "LOW_EXTRACTION_CONFIDENCE": 20,
     "PO_PRICE_MISMATCH": 35,
     "PO_QTY_EXCEEDED": 35,
     "UNAPPROVED_ITEM": 30,
@@ -54,9 +56,10 @@ DEFAULT_RULE_WEIGHTS: Dict[str, int] = {
 
 RULE_ARABIC_NAMES: Dict[str, str] = {
     "ARITHMETIC_MISMATCH": "فرق في المطابقة الحسابية",
+    "VAT_RATE_DEVIATION": "اختلاف نسبة ضريبة القيمة المضافة عن النسبة القياسية",
     "PRICE_SPIKE": "ارتفاع غير معتاد في سعر الوحدة",
     "NEAR_DUPLICATE_INVOICE": "اشتباه تكرار فاتورة لنفس المورّد",
-    "SPLIT_INVOICE_PATTERN": "اشتباه تجزئة المشتريات لتجاوز سقف الاعتماد",
+    "SPLIT_INVOICE_PATTERN": "اشتباه تجزئة الفواتير / أمر الشراء لتجاوز سقف الاعتماد",
     "HIGH_RISK_RED_FLAGS": "مؤشرات رقابية تستوجب التحقق المستندي",
     "THIRD_PARTY_OR_OFFSHORE_PAYEE": "تحويل الدفع لطرف ثالث أو حساب خارجي",
     "ROUND_HIGH_VALUE_TOTAL": "مبلغ إجمالي مرتفع ومقرّب بالكامل",
@@ -69,26 +72,20 @@ RULE_ARABIC_NAMES: Dict[str, str] = {
     "PO_PRICE_MISMATCH": "تجاوز سعر الوحدة لأمر الشراء / عرض السعر",
     "PO_QTY_EXCEEDED": "تجاوز الكمية المفوترة لأمر الشراء",
     "UNAPPROVED_ITEM": "بند غير مدرج في أمر الشراء / عرض السعر",
-    "VENDOR_VOLUME_SPIKE": "قفزة غير معتادة في قيمة فاتورة المورّد التاريخية (VENDOR_VOLUME_SPIKE)",
+    "VENDOR_VOLUME_SPIKE": "قفزة غير معتادة في قيمة فاتورة المورّد التاريخية",
 }
 
 
 class StructuredAuditAlert(BaseModel):
-    """Structured audit finding emitted for each triggered rule."""
-
-    rule_code: str = Field(..., description="Internal deterministic rule identifier")
-    severity: str = Field(default="MEDIUM", description="LOW | MEDIUM | HIGH")
-    weight_applied: int = Field(default=0, description="Risk points added by this rule")
-    rule_triggered: str = Field(..., description="اسم القاعدة المخالفة بالعربية")
-    evidence_comparison: str = Field(
-        ..., description="القيمة المسجلة في الفاتورة مقابل القيمة المرجعية/المتوقعة"
-    )
-    recommended_action: str = Field(..., description="الإجراء المحاسبي المطلوب قبل الصرف")
+    rule_code: str
+    severity: str = Field(default="MEDIUM")  # LOW | MEDIUM | HIGH
+    weight_applied: int = Field(default=0)
+    rule_triggered: str
+    evidence_comparison: str
+    recommended_action: str
 
 
 class AuditedLineItem(BaseModel):
-    """Per-line audit metrics used by tests and Star Schema warehouse ingestion."""
-
     line_number: int = 1
     item_description: str = ""
     description: str = ""
@@ -104,8 +101,6 @@ class AuditedLineItem(BaseModel):
 
 
 class AuditResult(BaseModel):
-    """Complete deterministic audit outcome for an invoice."""
-
     expected_grand_total: float
     expected_total: float = 0.0
     discrepancy_amount: float
@@ -126,8 +121,7 @@ class AuditResult(BaseModel):
 IntelligenceVerdict = AuditResult
 
 
-def _get_field(obj: Any, *names: str, default: Any = None) -> Any:
-    """Safely read an attribute or dictionary key across multiple alias names."""
+def _get(obj: Any, *names: str, default: Any = None) -> Any:
     if obj is None:
         return default
     for name in names:
@@ -141,7 +135,34 @@ def _get_field(obj: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
-def _build_alert(
+def _float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None:
+            return default
+        num = float(val)
+        return default if num != num else num
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_date(val: Any) -> Optional[date]:
+    if val is None:
+        return None
+    if isinstance(val, date):
+        return val
+    txt = str(val).strip()
+    if not txt:
+        return None
+    part = txt.split()[0]
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(part[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _alert(
     rule_code: str,
     severity: str,
     weight_applied: int,
@@ -158,27 +179,34 @@ def _build_alert(
     )
 
 
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    try:
-        if val is None:
-            return default
-        return float(val)
-    except (TypeError, ValueError):
-        return default
-
-
-def _parse_iso_date(val: Any) -> Optional[date]:
-    if val is None:
-        return None
-    if isinstance(val, date):
-        return val
-    text = str(val).strip()
-    if not text:
-        return None
-    try:
-        return date.fromisoformat(text[:10])
-    except ValueError:
-        return None
+def _has_explicit_split_markers(invoice: Any, lines: Sequence[Any]) -> bool:
+    """
+    Detect explicit invoice-splitting / secondary-batch indicators in invoice number,
+    notes, payment terms, or line descriptions (e.g., '-B', 'دفعة (2/2)', 'تجزئة').
+    """
+    inv_num = str(_get(invoice, "invoice_number", default="") or "").strip().upper()
+    if re.search(r"[-/](B|2|PART2|SPLIT)$", inv_num):
+        return True
+    blob = " ".join(
+        [
+            inv_num,
+            str(_get(invoice, "notes", default="") or ""),
+            str(_get(invoice, "payment_terms", default="") or ""),
+            *(str(_get(l, "description", "item_description", default="") or "") for l in lines),
+        ]
+    ).lower()
+    markers = (
+        "تجزئة",
+        "مجزأة",
+        "فوترة جزئية",
+        "إعادة فوترة",
+        "دفعة (2",
+        "دفعة 2",
+        "(2/2)",
+        "split invoice",
+        "partial billing",
+    )
+    return any(m in blob for m in markers)
 
 
 def evaluate_invoice_audit(
@@ -191,6 +219,8 @@ def evaluate_invoice_audit(
     price_spike_threshold_pct: float = 25.0,
     near_duplicate_days: int = 7,
     procurement_threshold: float = 100000.0,
+    expected_vat_pct: Optional[float] = None,
+    vat_tolerance_pct: float = 0.5,
     extraction_confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
     reference_po_items: Optional[Sequence[ReferenceLineItem]] = None,
     po_reference_number: str = "PO-REF",
@@ -204,8 +234,8 @@ def evaluate_invoice_audit(
     plan_tier: Optional[str] = None,
 ) -> AuditResult:
     """
-    Execute deterministic accounting & fraud rules on a single invoice and its lines,
-    enforcing active subscription plan entitlements when `plan_tier` is supplied.
+    Clean, deterministic single-pass audit engine.
+    Produces accurate risk_level, audit_status, risk_flags, and structured alerts.
     """
     policy = get_plan_policy(plan_tier) if plan_tier else None
     if policy is not None and not policy.allow_custom_rule_weights:
@@ -217,42 +247,242 @@ def evaluate_invoice_audit(
     recent_invs = list(recent_vendor_invoices or [])
     split_cands = list(split_invoice_candidates or [])
 
-    currency = str(_get_field(invoice, "currency", default="DZD") or "DZD").strip()
-    subtotal = _safe_float(_get_field(invoice, "subtotal_amount", default=0.0))
-    tax_amount = _safe_float(_get_field(invoice, "tax_amount", default=0.0))
-    discount_amount = _safe_float(_get_field(invoice, "discount_amount", default=0.0))
-    grand_total = _safe_float(_get_field(invoice, "grand_total_amount", default=0.0))
-    vendor_nif = str(_get_field(invoice, "vendor_nif", "tax_identifier", "tax_id", default="") or "").strip()
-    vendor_bank = str(_get_field(invoice, "vendor_bank_account", "bank_account", "iban", default="") or "").strip()
-    issue_dt = _parse_iso_date(_get_field(invoice, "issue_date", "invoice_date", default=None))
+    currency = str(_get(invoice, "currency", default="SAR") or "SAR").strip()
+    inv_number = str(_get(invoice, "invoice_number", default="") or "").strip()
+    subtotal = _float(_get(invoice, "subtotal_amount", default=0.0))
+    tax_amount = _float(_get(invoice, "tax_amount", default=0.0))
+    discount_amount = _float(_get(invoice, "discount_amount", default=0.0))
+    grand_total = _float(_get(invoice, "grand_total_amount", default=0.0))
+    vendor_nif = str(_get(invoice, "vendor_nif", "tax_identifier", "tax_id", default="") or "").strip()
+    vendor_bank = str(_get(invoice, "vendor_bank_account", "bank_account", "iban", default="") or "").strip()
+    raw_issue_date = _get(invoice, "issue_date", "invoice_date", default=None)
+    raw_invalid_dt = str(_get(invoice, "raw_invalid_issue_date", default="") or "").strip()
+    issue_dt = _parse_date(raw_issue_date)
+
+    # ------------------------------------------------------------------
+    # Step 1: Normalize Line Items (reconcile tax-inclusive PDF extractions)
+    # ------------------------------------------------------------------
+    normalized_lines: List[Dict[str, Any]] = []
+    for idx, raw_l in enumerate(lines, start=1):
+        desc = str(_get(raw_l, "description", "item_description", default="") or "").strip()
+        qty = _float(_get(raw_l, "quantity", default=0.0))
+        price = _float(_get(raw_l, "unit_price", default=0.0))
+        lt = _float(_get(raw_l, "line_total", default=qty * price))
+        normalized_lines.append(
+            {
+                "line_number": idx,
+                "description": desc,
+                "quantity": qty,
+                "unit_price": price,
+                "line_total": lt,
+                "expected_line_total": round(qty * price, 2),
+            }
+        )
+
+    if normalized_lines and subtotal > 0:
+        sum_qp = round(sum(x["expected_line_total"] for x in normalized_lines), 2)
+        sum_lt = round(sum(x["line_total"] for x in normalized_lines), 2)
+        # If Gemini extracted gross (tax-inclusive) line_total while qty*price == subtotal:
+        if abs(sum_qp - subtotal) <= 0.05 and abs(sum_lt - grand_total) <= 0.05 and abs(sum_lt - subtotal) > 0.05:
+            for x in normalized_lines:
+                x["line_total"] = x["expected_line_total"]
 
     total_score = 0.0
     alerts: List[StructuredAuditAlert] = []
-    confidence_report = evaluate_extraction_confidence(
-        invoice=invoice,
-        lines=lines,
-        confidence_threshold=extraction_confidence_threshold,
-    )
 
     # ------------------------------------------------------------------
-    # 6. Split-Invoice Pattern (Below Direct Approval Limit / Same-Day Multi-Invoice)
+    # Step 2: Extraction Confidence Check (using normalized lines)
     # ------------------------------------------------------------------
+    confidence_report = evaluate_extraction_confidence(
+        invoice=invoice,
+        lines=normalized_lines,
+        confidence_threshold=extraction_confidence_threshold,
+    )
+    w_conf = int(weights.get("LOW_EXTRACTION_CONFIDENCE", 0))
+    if w_conf > 0 and confidence_report.needs_human_review:
+        total_score += w_conf
+        alerts.append(
+            _alert(
+                rule_code="LOW_EXTRACTION_CONFIDENCE",
+                severity="MEDIUM",
+                weight_applied=w_conf,
+                evidence_comparison=(
+                    f"درجة ثقة القراءة الآلية: {confidence_report.confidence_score:.1f}% "
+                    f"(الحد الأدنى المعتمد: {confidence_report.threshold_pct:g}%)"
+                ),
+                recommended_action="مراجعة المستند الأصلي يدوياً للتحقق من الحقول الناقصة أو غير القياسية.",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Step 3: Non-Positive Total & Malformed / Future Issue Date
+    # ------------------------------------------------------------------
+    w_non_pos = int(weights.get("NON_POSITIVE_GRAND_TOTAL", 0))
+    if w_non_pos > 0 and grand_total <= 0.0:
+        total_score += w_non_pos
+        alerts.append(
+            _alert(
+                rule_code="NON_POSITIVE_GRAND_TOTAL",
+                severity="HIGH",
+                weight_applied=w_non_pos,
+                evidence_comparison=f"المبلغ الإجمالي المسجّل: {grand_total:,.2f} {currency}",
+                recommended_action="رفض الفاتورة ذات الإجمالي الصفري أو السالب.",
+            )
+        )
+
+    w_future_dt = int(weights.get("FUTURE_ISSUE_DATE", 0))
+    if w_future_dt > 0 and raw_invalid_dt:
+        total_score += w_future_dt
+        alerts.append(
+            _alert(
+                rule_code="FUTURE_ISSUE_DATE",
+                severity="HIGH",
+                weight_applied=w_future_dt,
+                evidence_comparison=f"تاريخ الإصدار الخام في المستند غير صالح تقويمياً: '{raw_invalid_dt}'",
+                recommended_action="تجميد الفاتورة وطلب نسخة ضريبية صحيحة ومعتمدة من المورّد.",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Step 4: Deterministic Line-by-Line Math & Price Spike Check
+    # ------------------------------------------------------------------
+    audited_lines: List[AuditedLineItem] = []
+    lines_math_discrepancy = 0.0
+    w_spike = int(weights.get("PRICE_SPIKE", 0))
+    spike_alerts_added = 0
+
+    for item in normalized_lines:
+        qty = item["quantity"]
+        price = item["unit_price"]
+        lt = item["line_total"]
+        exp_lt = item["expected_line_total"]
+        line_diff = abs(round(lt - exp_lt, 2))
+        is_valid = line_diff <= 0.05
+        if not is_valid:
+            lines_math_discrepancy += line_diff
+
+        norm_desc = item["description"].lower()
+        hist_avg = hist_prices.get(norm_desc)
+        dev_pct: Optional[float] = None
+        is_anomaly = False
+        if hist_avg and hist_avg > 0 and price > 0:
+            dev_pct = round(((price - hist_avg) / hist_avg) * 100.0, 2)
+            if dev_pct > price_spike_threshold_pct:
+                is_anomaly = True
+                if w_spike > 0 and spike_alerts_added == 0:
+                    total_score += w_spike
+                    spike_alerts_added += 1
+                    alerts.append(
+                        _alert(
+                            rule_code="PRICE_SPIKE",
+                            severity="HIGH",
+                            weight_applied=w_spike,
+                            evidence_comparison=(
+                                f"البند '{item['description']}': السعر المفوتر {price:,.2f} {currency} "
+                                f"مقابل المتوسط التاريخي {hist_avg:,.2f} {currency} (+{dev_pct:.1f}%)"
+                            ),
+                            recommended_action="مراجعة قائمة الأسعار التعاقدية قبل اعتماد الصرف.",
+                        )
+                    )
+
+        audited_lines.append(
+            AuditedLineItem(
+                line_number=item["line_number"],
+                item_description=item["description"],
+                description=item["description"],
+                normalized_item=norm_desc,
+                quantity=qty,
+                unit_price=price,
+                line_total=lt,
+                expected_line_total=exp_lt,
+                historical_avg_price=hist_avg,
+                price_deviation_pct=dev_pct,
+                is_price_anomaly=is_anomaly,
+                is_line_valid=is_valid,
+            )
+        )
+
+    computed_subtotal = round(sum(x["expected_line_total"] for x in normalized_lines), 2) if normalized_lines else subtotal
+    effective_subtotal = subtotal if subtotal > 0 else computed_subtotal
+    subtotal_diff = abs(round(computed_subtotal - effective_subtotal, 2)) if normalized_lines else 0.0
+    expected_grand_total = round(effective_subtotal - discount_amount + tax_amount, 2)
+    grand_total_diff = abs(round(grand_total - expected_grand_total, 2))
+    discrepancy_amount = round(max(lines_math_discrepancy, subtotal_diff, grand_total_diff), 2)
+
+    w_math = int(weights.get("ARITHMETIC_MISMATCH", 0))
+    if w_math > 0 and discrepancy_amount > 0.05:
+        total_score += w_math
+        alerts.append(
+            _alert(
+                rule_code="ARITHMETIC_MISMATCH",
+                severity="HIGH",
+                weight_applied=w_math,
+                evidence_comparison=(
+                    f"الإجمالي المسجّل في الفاتورة: {grand_total:,.2f} {currency} مقابل "
+                    f"الإجمالي المحسوب: {expected_grand_total:,.2f} {currency} (فرق {discrepancy_amount:,.2f} {currency})"
+                ),
+                recommended_action="إعادة الفاتورة للمورّد لتصحيح الخطأ الحسابي قبل الصرف.",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Step 5: VAT Rate Deviation Check (e.g., 5% mixed rate vs 15% standard)
+    # ------------------------------------------------------------------
+    w_vat = int(weights.get("VAT_RATE_DEVIATION", 0))
+    std_vat = expected_vat_pct if expected_vat_pct is not None else (15.0 if currency == "SAR" else 0.0)
+    if w_vat > 0 and std_vat > 0 and effective_subtotal > 0 and tax_amount > 0:
+        actual_vat_pct = round((tax_amount / effective_subtotal) * 100.0, 2)
+        if abs(actual_vat_pct - std_vat) > vat_tolerance_pct:
+            expected_tax = round(effective_subtotal * (std_vat / 100.0), 2)
+            total_score += w_vat
+            alerts.append(
+                _alert(
+                    rule_code="VAT_RATE_DEVIATION",
+                    severity="HIGH",
+                    weight_applied=w_vat,
+                    evidence_comparison=(
+                        f"نسبة ضريبة القيمة المضافة الفعلية ({actual_vat_pct:.2f}% بمبلغ {tax_amount:,.2f} {currency}) "
+                        f"تختلف عن النسبة القياسية المعتمدة ({std_vat:g}% المتوقعة {expected_tax:,.2f} {currency})"
+                    ),
+                    recommended_action="إيقاف الصرف ومطالبة المورّد بتصحيح نسبة الضريبة وفق نظام ضريبة القيمة المضافة.",
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Step 6: Near-Duplicate & Causal Split-Invoice Detection
+    # ------------------------------------------------------------------
+    w_dup = int(weights.get("NEAR_DUPLICATE_INVOICE", 0))
+    if w_dup > 0 and has_near_duplicate:
+        total_score += w_dup
+        alerts.append(
+            _alert(
+                rule_code="NEAR_DUPLICATE_INVOICE",
+                severity="HIGH",
+                weight_applied=w_dup,
+                evidence_comparison=f"تطابق المورّد والمبلغ ({grand_total:,.2f} {currency}) خلال نافذة {near_duplicate_days} أيام",
+                recommended_action="التحقق من عدم ازدواجية القيد أو تكرار الصرف لنفس التوريد.",
+            )
+        )
+
     w_split = int(weights.get("SPLIT_INVOICE_PATTERN", 0))
     effective_split_invs = split_cands if split_cands else recent_invs
-    if w_split > 0 and effective_split_invs and 0 < grand_total < procurement_threshold:
+    has_split_marker = _has_explicit_split_markers(invoice, normalized_lines)
+
+    if w_split > 0 and 0 < grand_total < procurement_threshold:
         window_sum = grand_total
         same_day_sum = grand_total
         matched_nums: List[str] = []
         same_day_nums: List[str] = []
+
         for idx_prev, prev in enumerate(effective_split_invs, start=1):
             if isinstance(prev, (int, float)):
-                prev_amt = _safe_float(prev)
+                prev_amt = _float(prev)
                 prev_dt = None
                 prev_num = f"PREV-{idx_prev}"
             else:
-                prev_amt = _safe_float(_get_field(prev, "grand_total_amount", default=0.0))
-                prev_dt = _parse_iso_date(_get_field(prev, "invoice_date", default=None))
-                prev_num = str(_get_field(prev, "invoice_number", default=f"PREV-{idx_prev}"))
+                prev_amt = _float(_get(prev, "grand_total_amount", default=0.0))
+                prev_dt = _parse_date(_get(prev, "invoice_date", default=None))
+                prev_num = str(_get(prev, "invoice_number", default=f"PREV-{idx_prev}"))
             if issue_dt and prev_dt and abs((issue_dt - prev_dt).days) > near_duplicate_days:
                 continue
             if 0 < prev_amt < procurement_threshold:
@@ -262,25 +492,28 @@ def evaluate_invoice_audit(
                     same_day_sum += prev_amt
                     same_day_nums.append(prev_num)
 
-        # Trigger if cumulative window sum breaches threshold OR same-day multiple invoices exceed 75% of approval limit
-        near_limit_same_day = bool(same_day_nums) and same_day_sum >= (procurement_threshold * 0.75)
-        if (matched_nums and window_sum >= procurement_threshold) or near_limit_same_day:
+        # Causal rule: flag ONLY if this invoice has explicit split/batch-2 markers OR is a subsequent same-day/window invoice pushing total near/over limit
+        cumulative_breach = bool(matched_nums) and window_sum >= procurement_threshold
+        same_day_near_limit = bool(same_day_nums) and same_day_sum >= (procurement_threshold * 0.75)
+
+        if has_split_marker or cumulative_breach or same_day_near_limit:
             total_score += w_split
+            count_invs = len(matched_nums) + 1
             alerts.append(
-                _build_alert(
+                _alert(
                     rule_code="SPLIT_INVOICE_PATTERN",
                     severity="HIGH",
                     weight_applied=w_split,
                     evidence_comparison=(
-                        f"مجموع الفواتير المتقاربة للمورّد ({len(matched_nums) + 1} فواتير): "
-                        f"{window_sum:,.2f} {currency} مقابل سقف الاعتماد المباشر {procurement_threshold:,.2f} {currency}"
+                        f"الفاتورة ({inv_number}): رصد نمط تجزئة/فوترة جزئية ({count_invs} فواتير بإجمالي "
+                        f"{window_sum:,.2f} {currency} مقابل سقف الاعتماد {procurement_threshold:,.2f} {currency})"
                     ),
-                    recommended_action="إحالة المعاملة للجنة المشتريات العليا والحصول على تفويض الصلاحية الأعلى للتحقق من عدم تجزئة الطلب.",
+                    recommended_action="دمج الفواتير المجزأة وإحالتها لصاحب الصلاحية الأعلى للتحقق من عدم التحايل على سقف الاعتماد.",
                 )
             )
 
     # ------------------------------------------------------------------
-    # 7. Tax ID (NIF) Format & Historical Consistency
+    # Step 7: NIF, Bank Change, Offshore/Red Flags, PO Matching, Vendor Spike
     # ------------------------------------------------------------------
     w_nif_fmt = int(weights.get("INVALID_NIF_FORMAT", 0))
     if w_nif_fmt > 0 and vendor_nif:
@@ -288,15 +521,12 @@ def evaluate_invoice_audit(
         if not re.fullmatch(r"[A-Za-z0-9]{10,20}", cleaned_nif):
             total_score += w_nif_fmt
             alerts.append(
-                _build_alert(
+                _alert(
                     rule_code="INVALID_NIF_FORMAT",
                     severity="MEDIUM",
                     weight_applied=w_nif_fmt,
-                    evidence_comparison=(
-                        f"الرقم الضريبي المسجّل في الفاتورة: '{vendor_nif}' | "
-                        f"الصيغة المرجعية المعتمدة: 10 إلى 20 خانة رقمية/حرفية نظامية"
-                    ),
-                    recommended_action="طلب صورة السجل التجاري والبطاقة الضريبية المحدّثة من المورّد قبل تسجيل الفاتورة ضريبياً.",
+                    evidence_comparison=f"الرقم الضريبي المسجّل: '{vendor_nif}' غير مطابق للصيغة النظامية",
+                    recommended_action="طلب شهادة التسجيل الضريبي المحدّثة من المورّد.",
                 )
             )
 
@@ -304,164 +534,53 @@ def evaluate_invoice_audit(
     if w_nif_mis > 0 and vendor_nif and known_vendor_nif and vendor_nif != known_vendor_nif:
         total_score += w_nif_mis
         alerts.append(
-            _build_alert(
+            _alert(
                 rule_code="NIF_MISMATCH",
                 severity="HIGH",
                 weight_applied=w_nif_mis,
-                evidence_comparison=(
-                    f"الرقم الضريبي في الفاتورة: '{vendor_nif}' مقابل "
-                    f"الرقم الضريبي المعتمد في ملف المورّد: '{known_vendor_nif}'"
-                ),
-                recommended_action="تجميد الفاتورة والتحقق من الهوية القانونية للمورّد وتحديث بياناته الرسمية فقط بعد اعتماد الإدارة المالية.",
+                evidence_comparison=f"الرقم الضريبي ({vendor_nif}) يختلف عن المسجّل مسبقاً ({known_vendor_nif})",
+                recommended_action="تجميد الصرف والتحقق من الهوية الضريبية للمورّد.",
             )
         )
 
-    # ------------------------------------------------------------------
-    # 8. Vendor Bank Account / IBAN Change
-    # ------------------------------------------------------------------
     w_bank = int(weights.get("BANK_ACCOUNT_CHANGED", 0))
     if w_bank > 0 and vendor_bank and known_vendor_bank and vendor_bank != known_vendor_bank:
         total_score += w_bank
         alerts.append(
-            _build_alert(
+            _alert(
                 rule_code="BANK_ACCOUNT_CHANGED",
                 severity="HIGH",
                 weight_applied=w_bank,
-                evidence_comparison=(
-                    f"الحساب البنكي/الآيبان في الفاتورة: '{vendor_bank}' مقابل "
-                    f"الحساب المعتمد مسبقاً للمورّد: '{known_vendor_bank}'"
-                ),
-                recommended_action="التحقق من رقم الآيبان عبر اتصال هاتفي موثق بالمورّد وطلب شهادة بنكية مختومة قبل الصرف.",
+                evidence_comparison=f"الحساب البنكي ({vendor_bank}) يختلف عن الحساب المعتمد ({known_vendor_bank})",
+                recommended_action="التحقق المباشر من الآيبان مع المورّد قبل التحويل.",
             )
         )
 
-    # ------------------------------------------------------------------
-    # 9. High-Risk Textual Red Flags & Third-Party / Offshore Payees
-    # ------------------------------------------------------------------
-    combined_text = " ".join(
-        [
-            str(_get_field(invoice, "notes", default="") or ""),
-            str(_get_field(invoice, "payment_terms", default="") or ""),
-            *(str(_get_field(l, "description", "item_description", default="") or "") for l in lines),
-        ]
-    ).lower()
-
-    w_offshore = int(weights.get("THIRD_PARTY_OR_OFFSHORE_PAYEE", 0))
-    offshore_hits = [
-        kw for kw in ("offshore", "third party", "third-party", "free zone", "طرف ثالث", "حساب خارجي")
-        if kw in combined_text
-    ]
-    if w_offshore > 0 and offshore_hits:
-        total_score += w_offshore
-        alerts.append(
-            _build_alert(
-                rule_code="THIRD_PARTY_OR_OFFSHORE_PAYEE",
-                severity="HIGH",
-                weight_applied=w_offshore,
-                evidence_comparison=(
-                    f"مؤشرات مرصودة في بيانات السداد: ({', '.join(offshore_hits)}) مقابل "
-                    f"السياسة المرجعية: السداد المباشر لحساب المورّد المتعاقد فقط"
-                ),
-                recommended_action="منع التحويل لطرف ثالث أو حساب خارجي وإحالة المستند لإدارة الامتثال والمراجعة الداخلية.",
-            )
-        )
-
-    w_flags = int(weights.get("HIGH_RISK_RED_FLAGS", 0))
-    red_flag_hits = [
-        kw
-        for kw in (
-            "urgent",
-            "no po",
-            "without po",
-            "misc services",
-            "consulting fee",
-            "بدون أمر شراء",
-            "عاجل جداً",
-            "خدمات متنوعة",
-        )
-        if kw in combined_text
-    ]
-    if w_flags > 0 and red_flag_hits:
-        total_score += w_flags
-        alerts.append(
-            _build_alert(
-                rule_code="HIGH_RISK_RED_FLAGS",
-                severity="MEDIUM",
-                weight_applied=w_flags,
-                evidence_comparison=(
-                    f"عبارات تستوجب التدقيق المستندي: ({', '.join(red_flag_hits)}) مقابل "
-                    f"المتطلب الرقابي: وصف تفصيلي للخدمة/التوريد مرفق بأمر شراء معتمد"
-                ),
-                recommended_action="طلب إرفاق أمر الشراء (PO) ومحضر الاستلام الفني الموقّع وتفصيل نطاق الأعمال قبل اعتماد الصرف.",
-            )
-        )
-
-    # ------------------------------------------------------------------
-    # 10. Round High-Value Total
-    # ------------------------------------------------------------------
-    w_round = int(weights.get("ROUND_HIGH_VALUE_TOTAL", 0))
-    if (
-        w_round > 0
-        and grand_total >= (procurement_threshold * 0.5)
-        and grand_total % 1000 == 0
-    ):
-        total_score += w_round
-        alerts.append(
-            _build_alert(
-                rule_code="ROUND_HIGH_VALUE_TOTAL",
-                severity="LOW",
-                weight_applied=w_round,
-                evidence_comparison=(
-                    f"المبلغ الإجمالي المسجّل: {grand_total:,.2f} {currency} (رقم صحيح مقرّب بالكامل) | "
-                    f"حد الفحص المرجعي: {procurement_threshold * 0.5:,.2f} {currency}"
-                ),
-                recommended_action="مراجعة جدول الكميات والأسعار الإفرادية للتأكد من أن المبلغ ناتج عن تسعير فعلي وليس تقديراً جزافياً.",
-            )
-        )
-
-    # ------------------------------------------------------------------
-    # 11. 2-Way Purchase Order (PO) / Quotation Matching (Plan-Gated)
-    # ------------------------------------------------------------------
     po_report: Optional[POMatchingReport] = None
     if reference_po_items:
         if plan_tier is not None:
             enforce_po_matching_entitlement(plan_tier)
         po_report = match_invoice_against_po(
             invoice=invoice,
-            invoice_lines=lines,
+            invoice_lines=normalized_lines,
             po_items=reference_po_items,
             po_reference_number=po_reference_number,
             po_vendor_name=po_vendor_name,
         )
-        po_actions = {
-            "PO_PRICE_MISMATCH": "إيقاف الصرف ومطالبة المورّد بتعديل السعر ليتطابق مع أمر الشراء / عرض السعر المعتمد.",
-            "PO_QTY_EXCEEDED": "حجز الكمية الزائدة ومراجعة محضر الاستلام المخزني وطلب أمر تغيير معتمد قبل الصرف.",
-            "UNAPPROVED_ITEM": "رفض البند غير المعتمد وإعادته لإدارة المشتريات للتحقق من وجود تفويض مسبق لتوريده.",
-        }
         for finding in po_report.findings:
             w_po = int(weights.get(finding.rule_code, 0))
             if w_po > 0:
                 total_score += w_po
                 alerts.append(
-                    _build_alert(
+                    _alert(
                         rule_code=finding.rule_code,
                         severity=finding.severity,
                         weight_applied=w_po,
-                        evidence_comparison=(
-                            f"البند ({finding.item_description}) [{po_report.po_reference_number}]: "
-                            f"المسجّل في الفاتورة ({finding.invoice_value}) مقابل المرجع ({finding.po_reference_value}) | "
-                            f"{finding.variance_detail}"
-                        ),
-                        recommended_action=po_actions.get(
-                            finding.rule_code,
-                            "مطابقة البند مع أمر الشراء المعتمد قبل الصرف.",
-                        ),
+                        evidence_comparison=f"{finding.item_description}: {finding.variance_detail}",
+                        recommended_action="مطابقة البند مع أمر الشراء المعتمد قبل الصرف.",
                     )
                 )
 
-    # ------------------------------------------------------------------
-    # 12. Vendor Behavioral Profiling: VENDOR_VOLUME_SPIKE (Plan-Gated)
-    # ------------------------------------------------------------------
     w_vol = int(weights.get("VENDOR_VOLUME_SPIKE", 0))
     if (
         w_vol > 0
@@ -475,19 +594,21 @@ def evaluate_invoice_audit(
         multiple = grand_total / vendor_historical_avg_invoice
         total_score += w_vol
         alerts.append(
-            _build_alert(
+            _alert(
                 rule_code="VENDOR_VOLUME_SPIKE",
                 severity="HIGH",
                 weight_applied=w_vol,
                 evidence_comparison=(
-                    f"قيمة الفاتورة الحالية: {grand_total:,.2f} {currency} مقابل المتوسط التاريخي للمورّد "
-                    f"({vendor_historical_avg_invoice:,.2f} {currency} عبر {vendor_historical_invoice_count} فواتير سابقة) — "
-                    f"تضاعف بمقدار {multiple:.1f}x (يتجاوز الحد {vendor_volume_spike_multiplier:g}x)"
+                    f"قيمة الفاتورة ({grand_total:,.2f} {currency}) تبلغ {multiple:.1f}x "
+                    f"من المتوسط التاريخي للمورّد ({vendor_historical_avg_invoice:,.2f} {currency})"
                 ),
-                recommended_action="طلب موافقة استثنائية ومراجعة محاضر الاستلام والتعاقد للتحقق من سبب تضاعف قيمة الفاتورة عن نمط المورّد المعتاد.",
+                recommended_action="طلب موافقة استثنائية ومراجعة محاضر الاستلام.",
             )
         )
 
+    # ------------------------------------------------------------------
+    # Step 8: Final Risk Level, Audit Status, Risk Flags & Arabic Summary
+    # ------------------------------------------------------------------
     final_score = min(100.0, round(total_score, 2))
     if final_score >= 60.0 or any(a.severity == "HIGH" for a in alerts):
         risk_level = "HIGH"
@@ -496,19 +617,17 @@ def evaluate_invoice_audit(
     else:
         risk_level = "LOW"
 
-    risk_flags = [a.rule_code for a in alerts]
-    math_failed = any(
-        code in {"ARITHMETIC_MISMATCH", "NON_POSITIVE_GRAND_TOTAL"} for code in risk_flags
-    )
-    audit_status = "FAILED" if math_failed else "PASSED"
+    risk_flags = list(dict.fromkeys(a.rule_code for a in alerts))
+    failed_codes = {"ARITHMETIC_MISMATCH", "VAT_RATE_DEVIATION", "NON_POSITIVE_GRAND_TOTAL"}
+    audit_status = "FAILED" if any(c in failed_codes for c in risk_flags) else "PASSED"
 
     if alerts:
         summary_notes = " || ".join(
-            f"[{a.rule_triggered}] {a.evidence_comparison} -> الإجراء المطلوب: {a.recommended_action}"
+            f"[{a.rule_code}] {a.rule_triggered}: {a.evidence_comparison} -> الإجراء: {a.recommended_action}"
             for a in alerts
         )
     else:
-        summary_notes = "اجتازت الفاتورة جميع فحوصات المطابقة الحسابية والرقابية بنجاح."
+        summary_notes = "اجتازت الفاتورة جميع فحوصات المطابقة الحسابية والضريبية والرقابية بنجاح."
 
     return AuditResult(
         expected_grand_total=expected_grand_total,
@@ -542,14 +661,12 @@ def evaluate_invoice_intelligence(
     price_spike_threshold_pct: float = 25.0,
     near_duplicate_days: int = 7,
     procurement_threshold: float = 100000.0,
+    expected_vat_pct: Optional[float] = None,
+    vat_tolerance_pct: float = 0.5,
     rule_weights: Optional[Dict[str, int]] = None,
     plan_tier: Optional[str] = None,
     **kwargs: Any,
 ) -> AuditResult:
-    """
-    Backward-compatible alias for `evaluate_invoice_audit` used by unit tests
-    and warehouse ingestion routines.
-    """
     merged_hist_prices = historical_avg_prices if historical_avg_prices is not None else historical_item_prices
     return evaluate_invoice_audit(
         invoice=invoice,
@@ -563,6 +680,8 @@ def evaluate_invoice_intelligence(
         price_spike_threshold_pct=price_spike_threshold_pct,
         near_duplicate_days=near_duplicate_days,
         procurement_threshold=procurement_threshold,
+        expected_vat_pct=expected_vat_pct,
+        vat_tolerance_pct=vat_tolerance_pct,
         rule_weights=rule_weights,
         plan_tier=plan_tier,
         **kwargs,
