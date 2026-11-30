@@ -1,4 +1,4 @@
-"""
+﻿"""
 Warehouse Ingestion & Analytical Query Repository (Star Schema Layer).
 Rebuilt from scratch to delegate 100% of auditing, VAT checking, confidence scoring,
 and split/duplicate detection to `app.intelligence.audit_engine.evaluate_invoice_audit`.
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 import pandas as pd
@@ -129,13 +129,6 @@ def ingest_invoice_record(
     plan_tier: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """
-    Single clean ingestion & audit pipeline:
-    1. Deduplicates by SHA-256 file hash.
-    2. Loads vendor historical context (prior invoices & line item unit prices).
-    3. Executes `evaluate_invoice_audit` as the sole decision maker.
-    4. Persists DimVendor, DimDate, FactInvoice, and FactInvoiceLine into SQLite.
-    """
     if file_sha256 and is_duplicate_file_hash(session, file_sha256):
         return {"status": "DUPLICATE_FILE", "file_sha256": file_sha256}
 
@@ -154,7 +147,6 @@ def ingest_invoice_record(
     vendor = _get_or_create_vendor(session, vendor_name, tax_id, bank_acc)
     dim_date = _get_or_create_date(session, parsed_dt)
 
-    # Query prior invoices for this vendor to supply historical context
     prior_invoices = (
         session.query(FactInvoice)
         .filter(FactInvoice.vendor_key == vendor.vendor_key)
@@ -264,7 +256,6 @@ def ingest_invoice_record(
 
 
 def fetch_invoices_dataframe(session: Session) -> pd.DataFrame:
-    """Return all ingested invoices joined with vendor names for dashboard & export."""
     rows = (
         session.query(FactInvoice, DimVendor.canonical_name, DimVendor.tax_identifier)
         .outerjoin(DimVendor, FactInvoice.vendor_key == DimVendor.vendor_key)
@@ -303,7 +294,6 @@ def fetch_invoices_dataframe(session: Session) -> pd.DataFrame:
 
 
 def fetch_invoice_lines_dataframe(session: Session, invoice_key: Optional[int] = None) -> pd.DataFrame:
-    """Return line-level audit details for a specific invoice or all invoices."""
     q = session.query(FactInvoiceLine)
     if invoice_key is not None:
         q = q.filter(FactInvoiceLine.invoice_key == int(invoice_key))
