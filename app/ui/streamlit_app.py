@@ -171,7 +171,7 @@ def enforce_vat_and_split_audit_flags(
         record.risk_level = "HIGH"
         record.summary_notes = f"{' || '.join(extra_notes)} || {existing_notes}".strip(" |")
         session.commit()
-# ... existing code ...
+                        lower_name = uploaded.name.lower()
                         if lower_name.endswith(".pdf"):
                             invoice, lines = parse_invoice_pdf_native(file_bytes, api_key=effective_api_key)
                             # Normalize tax-inclusive line_total if qty * unit_price equals subtotal_amount
