@@ -12,11 +12,12 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 import pandas as pd
-from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine, func
+from sqlalchemy.engine import Engine as _SAEngine
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.intelligence.audit_engine import evaluate_invoice_audit
-from app.warehouse.models import DimDate, DimVendor, FactInvoice, FactInvoiceLine
+from app.warehouse.models import Base, DimDate, DimVendor, FactInvoice, FactInvoiceLine
 
 
 def _get(obj: Any, *names: str, default: Any = None) -> Any:
@@ -66,7 +67,24 @@ def _parse_date_safe(val: Any) -> Optional[date]:
     return None
 
 
-def _get_or_create_vendor(session: Session, vendor_name: str, tax_id: Optional[str], bank_account: Optional[str]) -> DimVendor:
+def _as_session(session_or_engine):
+    if isinstance(session_or_engine, _SAEngine):
+        session_local = sessionmaker(
+            bind=session_or_engine,
+            autoflush=False,
+            autocommit=False,
+            expire_on_commit=False,
+        )
+        return session_local(), True
+    return session_or_engine, False
+
+
+def _get_or_create_vendor(
+    session: Session,
+    vendor_name: str,
+    tax_id: Optional[str],
+    bank_account: Optional[str],
+) -> DimVendor:
     clean_name = (vendor_name or "Unknown Vendor").strip()
     norm_key = clean_name.lower()
     vendor = session.query(DimVendor).filter(func.lower(DimVendor.canonical_name) == norm_key).first()
@@ -82,7 +100,11 @@ def _get_or_create_vendor(session: Session, vendor_name: str, tax_id: Optional[s
     else:
         if tax_id and not getattr(vendor, "tax_identifier", None):
             vendor.tax_identifier = tax_id
-        if bank_account and hasattr(DimVendor, "bank_account") and not getattr(vendor, "bank_account", None):
+        if (
+            bank_account
+            and hasattr(DimVendor, "bank_account")
+            and not getattr(vendor, "bank_account", None)
+        ):
             vendor.bank_account = bank_account
     return vendor
 
@@ -106,10 +128,20 @@ def _get_or_create_date(session: Session, dt: Optional[date]) -> Optional[DimDat
     return dim_dt
 
 
-def is_duplicate_file_hash(session: Session, file_sha256: str) -> bool:
+def is_duplicate_file_hash(session_or_engine, file_sha256: str) -> bool:
     if not file_sha256:
         return False
-    return session.query(FactInvoice.invoice_key).filter(FactInvoice.file_sha256 == file_sha256).first() is not None
+    sess, owned = _as_session(session_or_engine)
+    try:
+        return (
+            sess.query(FactInvoice.invoice_key)
+            .filter(FactInvoice.file_sha256 == file_sha256)
+            .first()
+            is not None
+        )
+    finally:
+        if owned:
+            sess.close()
 
 
 def ingest_invoice_record(
@@ -130,6 +162,13 @@ def ingest_invoice_record(
     plan_tier: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
+    """
+    Single clean ingestion & audit pipeline:
+    1. Deduplicates by SHA-256 file hash.
+    2. Loads vendor historical context (prior invoices & line item unit prices).
+    3. Executes `evaluate_invoice_audit` as the sole decision maker.
+    4. Persists DimVendor, DimDate, FactInvoice, and FactInvoiceLine into SQLite.
+    """
     if file_sha256 and is_duplicate_file_hash(session, file_sha256):
         return {"status": "DUPLICATE_FILE", "file_sha256": file_sha256}
 
@@ -213,7 +252,7 @@ def ingest_invoice_record(
         vendor_key=vendor.vendor_key,
         date_key=dim_date.date_key if dim_date else None,
         invoice_number=inv_number,
-        invoice_date=parsed_dt.isoformat() if parsed_dt else None,
+        invoice_date=parsed_dt,
         currency=currency,
         subtotal_amount=subtotal,
         tax_amount=tax_amt,
@@ -256,99 +295,139 @@ def ingest_invoice_record(
     }
 
 
-def fetch_invoices_dataframe(session: Session) -> pd.DataFrame:
-    rows = (
-        session.query(FactInvoice, DimVendor.canonical_name, DimVendor.tax_identifier)
-        .outerjoin(DimVendor, FactInvoice.vendor_key == DimVendor.vendor_key)
-        .order_by(FactInvoice.invoice_key.desc())
-        .all()
-    )
-    records: List[Dict[str, Any]] = []
-    for inv, v_name, v_nif in rows:
-        notes_txt = str(getattr(inv, "summary_notes", "") or "")
-        flags = list(dict.fromkeys(re.findall(r"\[([A-Z0-9_]+)\]", notes_txt)))
-        records.append(
-            {
-                "invoice_key": inv.invoice_key,
-                "invoice_number": inv.invoice_number,
-                "vendor_name": v_name or "Unknown",
-                "vendor_nif": v_nif or "",
-                "invoice_date": inv.invoice_date or "",
-                "source_filename": getattr(inv, "source_filename", "") or "",
-                "currency": inv.currency or "SAR",
-                "subtotal_amount": float(inv.subtotal_amount or 0.0),
-                "tax_amount": float(inv.tax_amount or 0.0),
-                "discount_amount": float(inv.discount_amount or 0.0),
-                "grand_total_amount": float(inv.grand_total_amount or 0.0),
-                "expected_grand_total": float(inv.expected_grand_total or 0.0),
-                "discrepancy_amount": float(inv.discrepancy_amount or 0.0),
-                "audit_status": getattr(inv, "audit_status", "PASSED") or "PASSED",
-                "risk_score": float(inv.risk_score or 0.0),
-                "risk_level": inv.risk_level or "LOW",
-                "risk_flags": ", ".join(flags) if flags else "—",
-                "review_status": getattr(inv, "review_status", "PENDING") or "PENDING",
-                "reviewer_note": getattr(inv, "reviewer_note", "") or "",
-                "summary_notes": notes_txt,
-            }
+def fetch_invoices_dataframe(session_or_engine) -> pd.DataFrame:
+    """Return all ingested invoices joined with vendor names for dashboard & export."""
+    sess, owned = _as_session(session_or_engine)
+    try:
+        rows = (
+            sess.query(FactInvoice, DimVendor.canonical_name, DimVendor.tax_identifier)
+            .outerjoin(DimVendor, FactInvoice.vendor_key == DimVendor.vendor_key)
+            .order_by(FactInvoice.invoice_key.desc())
+            .all()
         )
-    return pd.DataFrame(records)
+        records: List[Dict[str, Any]] = []
+        for inv, v_name, v_nif in rows:
+            notes_txt = str(getattr(inv, "summary_notes", "") or "")
+            flags = list(dict.fromkeys(re.findall(r"\[([A-Z0-9_]+)\]", notes_txt)))
+            records.append(
+                {
+                    "invoice_key": inv.invoice_key,
+                    "invoice_number": inv.invoice_number,
+                    "vendor_name": v_name or "Unknown",
+                    "vendor_nif": v_nif or "",
+                    "invoice_date": inv.invoice_date or "",
+                    "source_filename": getattr(inv, "source_filename", "") or "",
+                    "currency": inv.currency or "SAR",
+                    "subtotal_amount": float(inv.subtotal_amount or 0.0),
+                    "tax_amount": float(inv.tax_amount or 0.0),
+                    "discount_amount": float(inv.discount_amount or 0.0),
+                    "grand_total_amount": float(inv.grand_total_amount or 0.0),
+                    "expected_grand_total": float(inv.expected_grand_total or 0.0),
+                    "discrepancy_amount": float(inv.discrepancy_amount or 0.0),
+                    "audit_status": getattr(inv, "audit_status", "PASSED") or "PASSED",
+                    "risk_score": float(inv.risk_score or 0.0),
+                    "risk_level": inv.risk_level or "LOW",
+                    "risk_flags": ", ".join(flags) if flags else "—",
+                    "review_status": getattr(inv, "review_status", "PENDING") or "PENDING",
+                    "reviewer_note": getattr(inv, "reviewer_note", "") or "",
+                    "summary_notes": notes_txt,
+                }
+            )
+        return pd.DataFrame(records)
+    finally:
+        if owned:
+            sess.close()
 
 
-def fetch_invoice_lines_dataframe(session: Session, invoice_key: Optional[int] = None) -> pd.DataFrame:
-    q = session.query(FactInvoiceLine)
-    if invoice_key is not None:
-        q = q.filter(FactInvoiceLine.invoice_key == int(invoice_key))
-    rows = q.order_by(FactInvoiceLine.invoice_key.asc(), FactInvoiceLine.line_number.asc()).all()
-    return pd.DataFrame(
-        [
-            {
-                "invoice_key": r.invoice_key,
-                "line_number": r.line_number,
-                "description": r.description,
-                "quantity": float(r.quantity or 0.0),
-                "unit_price": float(r.unit_price or 0.0),
-                "line_total": float(r.line_total or 0.0),
-                "expected_line_total": float(r.expected_line_total or 0.0),
-                "is_price_anomaly": bool(getattr(r, "is_price_anomaly", False)),
-            }
-            for r in rows
-        ]
-    )
+def fetch_invoice_lines_dataframe(session_or_engine, invoice_key: Optional[int] = None) -> pd.DataFrame:
+    """Return line-level audit details for a specific invoice or all invoices."""
+    sess, owned = _as_session(session_or_engine)
+    try:
+        q = sess.query(FactInvoiceLine)
+        if invoice_key is not None:
+            q = q.filter(FactInvoiceLine.invoice_key == int(invoice_key))
+        rows = q.order_by(FactInvoiceLine.invoice_key.asc(), FactInvoiceLine.line_number.asc()).all()
+        return pd.DataFrame(
+            [
+                {
+                    "invoice_key": r.invoice_key,
+                    "line_number": r.line_number,
+                    "description": r.description,
+                    "quantity": float(r.quantity or 0.0),
+                    "unit_price": float(r.unit_price or 0.0),
+                    "line_total": float(r.line_total or 0.0),
+                    "expected_line_total": float(r.expected_line_total or 0.0),
+                    "is_price_anomaly": bool(getattr(r, "is_price_anomaly", False)),
+                }
+                for r in rows
+            ]
+        )
+    finally:
+        if owned:
+            sess.close()
 
-
-# ---------------------------------------------------------------------------
-# Compatibility exports required by app/ui/streamlit_app.py
-# ---------------------------------------------------------------------------
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from app.warehouse.models import Base
 
 def get_engine(db_url: str):
     connect_args = {"check_same_thread": False} if str(db_url).startswith("sqlite") else {}
     return create_engine(db_url, connect_args=connect_args, future=True)
 
+
 def init_db(engine) -> None:
     Base.metadata.create_all(bind=engine)
+
+
+def init_schema(engine) -> None:
+    init_db(engine)
+
 
 def get_session_factory(engine):
     return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
+
 def get_session(engine):
-    SessionLocal = get_session_factory(engine)
-    return SessionLocal()
+    session_local = get_session_factory(engine)
+    return session_local()
 
-def reset_warehouse(session: Session) -> None:
-    session.query(FactInvoiceLine).delete()
-    session.query(FactInvoice).delete()
-    session.query(DimVendor).delete()
-    session.query(DimDate).delete()
-    session.commit()
 
-def clear_all_invoices(session: Session) -> None:
-    reset_warehouse(session)
+def reset_warehouse(session_or_engine) -> None:
+    sess, owned = _as_session(session_or_engine)
+    try:
+        sess.query(FactInvoiceLine).delete()
+        sess.query(FactInvoice).delete()
+        sess.query(DimVendor).delete()
+        sess.query(DimDate).delete()
+        sess.commit()
+    finally:
+        if owned:
+            sess.close()
 
-def fetch_dashboard_kpis(session: Session) -> Dict[str, Any]:
-    df = fetch_invoices_dataframe(session)
+
+def clear_all_invoices(session_or_engine) -> None:
+    reset_warehouse(session_or_engine)
+
+
+def fetch_lines_for_invoice(session_or_engine, invoice_key: int) -> pd.DataFrame:
+    return fetch_invoice_lines_dataframe(session_or_engine, invoice_key=invoice_key)
+
+
+def fetch_vendor_spend_dataframe(session_or_engine) -> pd.DataFrame:
+    df = fetch_invoices_dataframe(session_or_engine)
+    if df.empty:
+        return pd.DataFrame(columns=["vendor_name", "invoice_count", "total_spend", "high_risk_count"])
+    return (
+        df.groupby("vendor_name", as_index=False)
+        .agg(
+            invoice_count=("invoice_key", "count"),
+            total_spend=("grand_total_amount", "sum"),
+            high_risk_count=("risk_level", lambda s: int((s == "HIGH").sum())),
+        )
+        .sort_values(by="total_spend", ascending=False)
+        .reset_index(drop=True)
+    )
+
+
+def fetch_dashboard_kpis(session_or_engine) -> Dict[str, Any]:
+    df = fetch_invoices_dataframe(session_or_engine)
     if df.empty:
         return {
             "total_invoices": 0,
@@ -366,65 +445,3 @@ def fetch_dashboard_kpis(session: Session) -> Dict[str, Any]:
         "low_risk_count": int((df["risk_level"] == "LOW").sum()),
         "total_discrepancy": float(df["discrepancy_amount"].abs().sum()),
     }
-
-
-def init_schema(engine) -> None:
-    init_db(engine)
-
-def fetch_lines_for_invoice(session: Session, invoice_key: int) -> pd.DataFrame:
-    return fetch_invoice_lines_dataframe(session, invoice_key=invoice_key)
-
-def fetch_vendor_spend_dataframe(session: Session) -> pd.DataFrame:
-    df = fetch_invoices_dataframe(session)
-    if df.empty:
-        return pd.DataFrame(columns=["vendor_name", "invoice_count", "total_spend", "high_risk_count"])
-    grouped = (
-        df.groupby("vendor_name", as_index=False)
-        .agg(
-            invoice_count=("invoice_key", "count"),
-            total_spend=("grand_total_amount", "sum"),
-            high_risk_count=("risk_level", lambda s: int((s == "HIGH").sum())),
-        )
-        .sort_values(by="total_spend", ascending=False)
-        .reset_index(drop=True)
-    )
-    return grouped
-
-
-# ---------------------------------------------------------------------------
-# Engine-or-Session Auto-Adapter Wrappers
-# ---------------------------------------------------------------------------
-from sqlalchemy.engine import Engine as _SAEngine
-
-def _as_session(session_or_engine):
-    if isinstance(session_or_engine, _SAEngine):
-        _SL = sessionmaker(bind=session_or_engine, autoflush=False, autocommit=False, expire_on_commit=False)
-        return _SL(), True
-    return session_or_engine, False
-
-_orig_fetch_invoices_df = fetch_invoices_dataframe
-def fetch_invoices_dataframe(session_or_engine) -> pd.DataFrame:
-    sess, owned = _as_session(session_or_engine)
-    try:
-        return _orig_fetch_invoices_df(sess)
-    finally:
-        if owned:
-            sess.close()
-
-_orig_fetch_lines_df = fetch_invoice_lines_dataframe
-def fetch_invoice_lines_dataframe(session_or_engine, invoice_key: Optional[int] = None) -> pd.DataFrame:
-    sess, owned = _as_session(session_or_engine)
-    try:
-        return _orig_fetch_lines_df(sess, invoice_key=invoice_key)
-    finally:
-        if owned:
-            sess.close()
-
-_orig_reset_warehouse = reset_warehouse
-def reset_warehouse(session_or_engine) -> None:
-    sess, owned = _as_session(session_or_engine)
-    try:
-        _orig_reset_warehouse(sess)
-    finally:
-        if owned:
-            sess.close()
