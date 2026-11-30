@@ -252,7 +252,7 @@ def ingest_invoice_record(
         vendor_key=vendor.vendor_key,
         date_key=dim_date.date_key if dim_date else None,
         invoice_number=inv_number,
-        invoice_date=parsed_dt,
+        invoice_date=dim_date,
         currency=currency,
         subtotal_amount=subtotal,
         tax_amount=tax_amt,
