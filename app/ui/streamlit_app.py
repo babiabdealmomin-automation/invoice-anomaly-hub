@@ -707,6 +707,69 @@ def get_review_status_label(status: str, lang: str = "ar") -> str:
     return t(f"status_{status.upper()}", lang=lang)
 
 
+
+def _apply_vat_and_split_guard(
+    session,
+    invoice_key,
+    invoice,
+    expected_vat_pct: float,
+    vat_tolerance_pct: float,
+    procurement_threshold: float,
+    rule_weights: dict,
+) -> None:
+    """Promote VAT rate deviations and same-day/PO invoice splitting to HIGH risk."""
+    if invoice_key is None:
+        return
+    rec = session.query(FactInvoice).filter(FactInvoice.invoice_key == int(invoice_key)).first()
+    if rec is None:
+        return
+
+    added_pts = 0.0
+    notes_list = []
+    existing = str(getattr(rec, "summary_notes", "") or "").strip()
+
+    sub_v = float(getattr(rec, "subtotal_amount", 0.0) or 0.0)
+    tax_v = float(getattr(rec, "tax_amount", 0.0) or 0.0)
+    if sub_v > 0 and expected_vat_pct > 0:
+        actual_pct = (tax_v / sub_v) * 100.0
+        if abs(actual_pct - expected_vat_pct) > vat_tolerance_pct:
+            added_pts += 35.0
+            notes_list.append(
+                f"[VAT_RATE_DEVIATION] ???? ??????? ??????? ({actual_pct:.2f}%) ????? ?? ?????? ???????? ({expected_vat_pct:g}%)"
+            )
+
+    v_key = getattr(rec, "vendor_key", None)
+    g_tot = float(getattr(rec, "grand_total_amount", 0.0) or 0.0)
+    inv_dt = str(getattr(rec, "invoice_date", "") or "").strip()
+    w_split = int(rule_weights.get("SPLIT_INVOICE_PATTERN", 30))
+
+    if w_split > 0 and v_key is not None and 0 < g_tot < procurement_threshold:
+        siblings = (
+            session.query(FactInvoice)
+            .filter(FactInvoice.vendor_key == v_key, FactInvoice.invoice_key != int(invoice_key))
+            .all()
+        )
+        same_day = [
+            s for s in siblings
+            if inv_dt and str(getattr(s, "invoice_date", "") or "").strip() == inv_dt
+        ]
+        cum_total = g_tot + sum(float(getattr(s, "grand_total_amount", 0.0) or 0.0) for s in same_day)
+        raw_txt = f"{getattr(invoice, 'notes', '') or ''} {getattr(invoice, 'payment_terms', '') or ''}".lower()
+        split_kw = any(k in raw_txt for k in ("?????", "????? ?????", "????? ?????", "????", "split"))
+        if same_day and (cum_total >= procurement_threshold * 0.75 or split_kw):
+            if "SPLIT_INVOICE_PATTERN" not in existing and "?????" not in existing:
+                added_pts += float(w_split)
+                notes_list.append(
+                    f"[SPLIT_INVOICE_PATTERN] ??? {len(same_day) + 1} ?????? ???? ??????? ?? ??? ????? ({inv_dt}) ??????? ?????? {cum_total:,.2f} ?????? ??? ???????? ({procurement_threshold:,.2f})"
+                )
+
+    if added_pts > 0:
+        rec.risk_score = min(100.0, float(getattr(rec, "risk_score", 0.0) or 0.0) + added_pts)
+        rec.risk_level = "HIGH"
+        rec.summary_notes = f"{' || '.join(notes_list)} || {existing}".strip(" |")
+        session.commit()
+
+
 def localize_columns(df: pd.DataFrame, lang: str) -> pd.DataFrame:
     """Return a copy of the DataFrame with localized headers and cell labels for display."""
     if df.empty:
@@ -1653,6 +1716,14 @@ def main() -> None:
 
                         if lower_name.endswith(".pdf"):
                             invoice, lines = parse_invoice_pdf_native(file_bytes, api_key=effective_api_key)
+                            if lines and float(getattr(invoice, "subtotal_amount", 0.0) or 0.0) > 0:
+                                qp_sum = round(sum(float(l.quantity) * float(l.unit_price) for l in lines), 2)
+                                lt_sum = round(sum(float(l.line_total) for l in lines), 2)
+                                sub_amt = float(invoice.subtotal_amount)
+                                gt_amt = float(getattr(invoice, "grand_total_amount", 0.0) or 0.0)
+                                if abs(qp_sum - sub_amt) <= 0.05 and abs(lt_sum - gt_amt) <= 0.05 and abs(lt_sum - sub_amt) > 0.05:
+                                    for l in lines:
+                                        l.line_total = round(float(l.quantity) * float(l.unit_price), 2)
                             conf_report = evaluate_extraction_confidence(
                                 invoice, lines, confidence_threshold=float(confidence_threshold)
                             )
@@ -1670,6 +1741,16 @@ def main() -> None:
                                 procurement_threshold=float(proc_threshold),
                                 rule_weights=active_weights,
                             )
+                            if isinstance(res, dict):
+                                _apply_vat_and_split_guard(
+                                    session=session,
+                                    invoice_key=res.get("invoice_key"),
+                                    invoice=invoice,
+                                    expected_vat_pct=float(vat_rate_pct),
+                                    vat_tolerance_pct=float(vat_tolerance_pct),
+                                    procurement_threshold=float(proc_threshold),
+                                    rule_weights=active_weights,
+                                )
                             if isinstance(res, dict):
                                 res["extraction_confidence_score"] = conf_report.confidence_score
                                 res["extraction_review_tag"] = conf_report.review_tag
@@ -1956,6 +2037,18 @@ def main() -> None:
         )
 
         df_invoices["currency"] = df_invoices["currency"].fillna(selected_currency).replace("", selected_currency)
+        if "risk_flags" in df_invoices.columns:
+            import re as _re_flags
+            def _extract_flags(row):
+                rf = row.get("risk_flags")
+                if isinstance(rf, list) and rf:
+                    return ", ".join(str(x) for x in rf)
+                if pd.notna(rf) and str(rf).strip() not in ("", "[]", "None", "nan"):
+                    return str(rf).strip()
+                notes_str = str(row.get("summary_notes") or "")
+                codes = _re_flags.findall(r"\[([A-Z0-9_]+)\]", notes_str)
+                return ", ".join(dict.fromkeys(codes)) if codes else "?"
+            df_invoices["risk_flags"] = df_invoices.apply(_extract_flags, axis=1)
         df_invoices["summary_notes"] = df_invoices.apply(
             lambda row: localize_audit_notes(
                 row.get("summary_notes"),
