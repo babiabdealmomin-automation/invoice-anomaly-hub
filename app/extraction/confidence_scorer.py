@@ -8,7 +8,7 @@ reconciliation (0% - 100%), automatically tagging invoices below threshold
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 from pydantic import BaseModel, Field
@@ -47,11 +47,15 @@ def _is_valid_date_str(val: Any) -> bool:
     txt = str(val).strip()
     if not txt:
         return False
-    try:
-        date.fromisoformat(txt[:10])
-        return True
-    except ValueError:
-        return False
+    # Support ISO (YYYY-MM-DD), European/Arabic (DD-MM-YYYY, DD/MM/YYYY), and timestamps
+    date_part = txt.split()[0]
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            datetime.strptime(date_part[:10], fmt)
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def _get_val(obj: Any, *names: str, default: Any = None) -> Any:
@@ -176,31 +180,39 @@ def evaluate_extraction_confidence(
     # ------------------------------------------------------------------
     if lines:
         computed_lines_sum = 0.0
+        computed_qty_price_sum = 0.0
         for line in lines:
+            q = _safe_float(_get_val(line, "quantity", default=0.0)) or 0.0
+            p = _safe_float(_get_val(line, "unit_price", default=0.0)) or 0.0
+            qty_x_price = round(q * p, 2)
             l_tot = _safe_float(_get_val(line, "line_total", default=None))
             if l_tot is None:
-                q = _safe_float(_get_val(line, "quantity", default=0.0)) or 0.0
-                p = _safe_float(_get_val(line, "unit_price", default=0.0)) or 0.0
-                l_tot = q * p
+                l_tot = qty_x_price
             computed_lines_sum += l_tot
+            computed_qty_price_sum += qty_x_price
 
         if subtotal is not None and subtotal > 0:
-            diff = abs(round(computed_lines_sum - subtotal, 2))
+            diff_sub = abs(round(computed_lines_sum - subtotal, 2))
+            diff_qp = abs(round(computed_qty_price_sum - subtotal, 2))
+            diff_gt = (
+                abs(round(computed_lines_sum - grand_total, 2))
+                if (grand_total is not None and grand_total > 0)
+                else diff_sub
+            )
             tolerance = max(0.05, subtotal * 0.005)
-            if diff <= tolerance:
+            # Match passes if lines match subtotal (pre-tax) OR if line_total is tax-inclusive and matches grand_total while qty*price matches subtotal
+            if diff_sub <= tolerance or (diff_qp <= tolerance and diff_gt <= tolerance):
                 score += 20.0
                 breakdown["lines_subtotal_match"] = "EXACT_MATCH"
             else:
-                # Partial proportional credit if close, 0 if large OCR mismatch
-                ratio_err = diff / subtotal
+                ratio_err = min(diff_sub, diff_qp) / subtotal
                 if ratio_err <= 0.05:
                     score += 10.0
                 suspect_fields.append(
-                    f"مجموع البنود ({computed_lines_sum:,.2f}) لا يطابق الإجمالي قبل الضريبة ({subtotal:,.2f})"
+                    f"مجموع البنود ({computed_qty_price_sum:,.2f}) لا يطابق الإجمالي قبل الضريبة ({subtotal:,.2f})"
                 )
-                breakdown["lines_subtotal_match"] = f"MISMATCH_DIFF_{diff:.2f}"
+                breakdown["lines_subtotal_match"] = f"MISMATCH_DIFF_{min(diff_sub, diff_qp):.2f}"
         elif grand_total is not None and grand_total > 0:
-            # Fallback if subtotal wasn't explicitly extracted on simple receipts
             score += 14.0
             breakdown["lines_subtotal_match"] = "SUBTOTAL_NOT_EXPLICIT"
         else:

@@ -235,169 +235,15 @@ def evaluate_invoice_audit(
     )
 
     # ------------------------------------------------------------------
-    # 1. Arithmetic Reconciliation & Per-Line Price Deviation Analysis
-    # ------------------------------------------------------------------
-    computed_lines_sum = 0.0
-    line_math_errors: List[str] = []
-    audited_lines: List[AuditedLineItem] = []
-
-    for idx, line in enumerate(lines, start=1):
-        line_num = int(_safe_float(_get_field(line, "line_number", default=idx), default=float(idx)))
-        desc = str(_get_field(line, "item_description", "description", default="") or "").strip()
-        qty = _safe_float(_get_field(line, "quantity", default=0.0))
-        unit_p = _safe_float(_get_field(line, "unit_price", default=0.0))
-        raw_line_tot = _get_field(line, "line_total", default=None)
-        line_tot = _safe_float(raw_line_tot, default=round(qty * unit_p, 2))
-        expected_line = round(qty * unit_p, 2)
-        computed_lines_sum += expected_line
-
-        line_valid = True
-        if raw_line_tot is not None and abs(line_tot - expected_line) > 0.05:
-            line_valid = False
-            line_math_errors.append(
-                f"البند #{idx}: المسجّل {line_tot:,.2f} مقابل المتوقع {expected_line:,.2f} {currency}"
-            )
-
-        avg_p = hist_prices.get(desc.lower())
-        dev_pct: Optional[float] = None
-        is_anomaly = False
-        if avg_p is not None and avg_p > 0:
-            dev_pct = round(((unit_p - avg_p) / avg_p) * 100.0, 2)
-            if dev_pct > price_spike_threshold_pct:
-                is_anomaly = True
-
-        audited_lines.append(
-            AuditedLineItem(
-                line_number=line_num,
-                item_description=desc,
-                description=desc,
-                normalized_item=re.sub(r"\s+", " ", desc.lower()).strip(),
-                quantity=qty,
-                unit_price=unit_p,
-                line_total=line_tot,
-                expected_line_total=expected_line,
-                historical_avg_price=avg_p,
-                price_deviation_pct=dev_pct,
-                is_price_anomaly=is_anomaly,
-                is_line_valid=line_valid,
-            )
-        )
-
-    base_subtotal = computed_lines_sum if lines else subtotal
-    expected_grand_total = round(base_subtotal + tax_amount - discount_amount, 2)
-    discrepancy_amount = round(grand_total - expected_grand_total, 2)
-
-    w_math = int(weights.get("ARITHMETIC_MISMATCH", 0))
-    if w_math > 0 and (abs(discrepancy_amount) > 0.05 or line_math_errors):
-        total_score += w_math
-        evidence = (
-            f"الإجمالي المسجّل في الفاتورة: {grand_total:,.2f} {currency} | "
-            f"الإجمالي المحسوب المتوقع: {expected_grand_total:,.2f} {currency} | "
-            f"مقدار الفارق: {discrepancy_amount:+,.2f} {currency}"
-        )
-        if line_math_errors:
-            evidence += f" ({'؛ '.join(line_math_errors)})"
-        alerts.append(
-            _build_alert(
-                rule_code="ARITHMETIC_MISMATCH",
-                severity="MEDIUM",
-                weight_applied=w_math,
-                evidence_comparison=evidence,
-                recommended_action="إيقاف الصرف ومطالبة المورّد بإصدار فاتورة مصححة أو إشعار دائن/مدين لتسوية الفارق الحسابي.",
-            )
-        )
-
-    # ------------------------------------------------------------------
-    # 2. Non-Positive Grand Total
-    # ------------------------------------------------------------------
-    w_nonpos = int(weights.get("NON_POSITIVE_GRAND_TOTAL", 0))
-    if w_nonpos > 0 and grand_total <= 0.0:
-        total_score += w_nonpos
-        alerts.append(
-            _build_alert(
-                rule_code="NON_POSITIVE_GRAND_TOTAL",
-                severity="HIGH",
-                weight_applied=w_nonpos,
-                evidence_comparison=(
-                    f"المبلغ الإجمالي المسجّل: {grand_total:,.2f} {currency} | "
-                    f"القيمة المرجعية المقبولة: أكبر من 0.00 {currency}"
-                ),
-                recommended_action="مراجعة المستند للتأكد مما إذا كان إشعار دائن (Credit Note) أو قيد تسوية قبل الترحيل المحاسبي.",
-            )
-        )
-
-    # ------------------------------------------------------------------
-    # 3. Future Issue Date Realism
-    # ------------------------------------------------------------------
-    w_future = int(weights.get("FUTURE_ISSUE_DATE", 0))
-    today_dt = date.today()
-    if w_future > 0 and issue_dt is not None and issue_dt > today_dt:
-        days_ahead = (issue_dt - today_dt).days
-        total_score += w_future
-        alerts.append(
-            _build_alert(
-                rule_code="FUTURE_ISSUE_DATE",
-                severity="HIGH",
-                weight_applied=w_future,
-                evidence_comparison=(
-                    f"تاريخ الإصدار المسجّل: {issue_dt.isoformat()} | "
-                    f"الحد المرجعي الأقصى (تاريخ اليوم): {today_dt.isoformat()} | "
-                    f"التجاوز: +{days_ahead} يوم"
-                ),
-                recommended_action="رفض الفاتورة مؤقتاً وإعادتها للمورّد لتصحيح تاريخ الإصدار بما يطابق تاريخ التوريد الفعلي.",
-            )
-        )
-
-    # ------------------------------------------------------------------
-    # 4. Unit Price Spike vs. Vendor Historical Baseline
-    # ------------------------------------------------------------------
-    w_spike = int(weights.get("PRICE_SPIKE", 0))
-    if w_spike > 0:
-        for al in audited_lines:
-            if al.is_price_anomaly and al.historical_avg_price:
-                total_score += w_spike
-                alerts.append(
-                    _build_alert(
-                        rule_code="PRICE_SPIKE",
-                        severity="MEDIUM",
-                        weight_applied=w_spike,
-                        evidence_comparison=(
-                            f"البند ({al.description}): السعر المسجّل {al.unit_price:,.2f} {currency} مقابل "
-                            f"متوسط السعر التاريخي للمورّد {al.historical_avg_price:,.2f} {currency} "
-                            f"(زيادة +{al.price_deviation_pct:.1f}% تتجاوز العتبة {price_spike_threshold_pct:g}%)"
-                        ),
-                        recommended_action="مطابقة السعر مع العقد الإطاري أو أمر الشراء المعتمد وطلب مبرر خطي للزيادة السعرية قبل الاعتماد.",
-                    )
-                )
-                break
-
-    # ------------------------------------------------------------------
-    # 5. Near-Duplicate Invoice Detection
-    # ------------------------------------------------------------------
-    w_ndup = int(weights.get("NEAR_DUPLICATE_INVOICE", 0))
-    if w_ndup > 0 and has_near_duplicate:
-        total_score += w_ndup
-        alerts.append(
-            _build_alert(
-                rule_code="NEAR_DUPLICATE_INVOICE",
-                severity="MEDIUM",
-                weight_applied=w_ndup,
-                evidence_comparison=(
-                    f"تم رصد فاتورة سابقة لنفس المورّد بمبلغ مطابق/متقارب ({grand_total:,.2f} {currency}) "
-                    f"خلال نافذة {near_duplicate_days} يوم/أيام"
-                ),
-                recommended_action="التحقق من عدم ازدواج الفوترة أو تكرار الدفع لنفس التوريد قبل الاعتماد.",
-            )
-        )
-
-    # ------------------------------------------------------------------
-    # 6. Split-Invoice Pattern (Below Direct Approval Limit)
+    # 6. Split-Invoice Pattern (Below Direct Approval Limit / Same-Day Multi-Invoice)
     # ------------------------------------------------------------------
     w_split = int(weights.get("SPLIT_INVOICE_PATTERN", 0))
     effective_split_invs = split_cands if split_cands else recent_invs
     if w_split > 0 and effective_split_invs and 0 < grand_total < procurement_threshold:
         window_sum = grand_total
+        same_day_sum = grand_total
         matched_nums: List[str] = []
+        same_day_nums: List[str] = []
         for idx_prev, prev in enumerate(effective_split_invs, start=1):
             if isinstance(prev, (int, float)):
                 prev_amt = _safe_float(prev)
@@ -412,7 +258,13 @@ def evaluate_invoice_audit(
             if 0 < prev_amt < procurement_threshold:
                 window_sum += prev_amt
                 matched_nums.append(prev_num)
-        if matched_nums and window_sum >= procurement_threshold:
+                if issue_dt and prev_dt and issue_dt == prev_dt:
+                    same_day_sum += prev_amt
+                    same_day_nums.append(prev_num)
+
+        # Trigger if cumulative window sum breaches threshold OR same-day multiple invoices exceed 75% of approval limit
+        near_limit_same_day = bool(same_day_nums) and same_day_sum >= (procurement_threshold * 0.75)
+        if (matched_nums and window_sum >= procurement_threshold) or near_limit_same_day:
             total_score += w_split
             alerts.append(
                 _build_alert(
