@@ -248,41 +248,42 @@ def ingest_invoice_record(
         f"{vendor_name}|{inv_number}|{grand_total}|{source_filename}".encode("utf-8")
     ).hexdigest()
 
-    fact_inv = FactInvoice(
-        vendor_key=vendor.vendor_key,
-        date_key=dim_date.date_key if dim_date else None,
-        invoice_number=inv_number,
-        invoice_date=dim_date,
-        currency=currency,
-        subtotal_amount=subtotal,
-        tax_amount=tax_amt,
-        discount_amount=discount_amt,
-        grand_total_amount=grand_total,
-        expected_grand_total=verdict.expected_grand_total,
-        discrepancy_amount=verdict.discrepancy_amount,
-        audit_status=verdict.audit_status,
-        risk_score=verdict.risk_score,
-        risk_level=verdict.risk_level,
-        summary_notes=verdict.summary_notes,
-        file_sha256=effective_hash,
-        source_filename=source_filename,
-    )
+    inv_payload = {
+        "vendor_key": vendor.vendor_key,
+        "date_key": dim_date.date_key if dim_date else None,
+        "invoice_number": inv_number,
+        "invoice_date": dim_date,
+        "currency": currency,
+        "subtotal_amount": subtotal,
+        "tax_amount": tax_amt,
+        "discount_amount": discount_amt,
+        "grand_total_amount": grand_total,
+        "expected_grand_total": verdict.expected_grand_total,
+        "expected_total": verdict.expected_grand_total,
+        "discrepancy_amount": verdict.discrepancy_amount,
+        "audit_status": verdict.audit_status,
+        "risk_score": verdict.risk_score,
+        "risk_level": verdict.risk_level,
+        "summary_notes": verdict.summary_notes,
+        "file_sha256": effective_hash,
+        "source_filename": source_filename,
+    }
+    fact_inv = FactInvoice(**{k: v for k, v in inv_payload.items() if hasattr(FactInvoice, k)})
     session.add(fact_inv)
     session.flush()
 
     for line_item in verdict.lines:
-        session.add(
-            FactInvoiceLine(
-                invoice_key=fact_inv.invoice_key,
-                line_number=line_item.line_number,
-                description=line_item.description,
-                quantity=line_item.quantity,
-                unit_price=line_item.unit_price,
-                line_total=line_item.line_total,
-                expected_line_total=line_item.expected_line_total,
-                is_price_anomaly=line_item.is_price_anomaly,
-            )
-        )
+        line_payload = {
+            "invoice_key": fact_inv.invoice_key,
+            "line_number": line_item.line_number,
+            "description": line_item.description,
+            "quantity": line_item.quantity,
+            "unit_price": line_item.unit_price,
+            "line_total": line_item.line_total,
+            "expected_line_total": line_item.expected_line_total,
+            "is_price_anomaly": line_item.is_price_anomaly,
+        }
+        session.add(FactInvoiceLine(**{k: v for k, v in line_payload.items() if hasattr(FactInvoiceLine, k)}))
 
     session.commit()
     return {
