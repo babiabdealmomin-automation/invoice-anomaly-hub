@@ -35,6 +35,7 @@ INVOICE_SCHEMA = {
         "tax_amount": {"type": "NUMBER"},
         "discount_amount": {"type": "NUMBER"},
         "grand_total_amount": {"type": "NUMBER"},
+        "notes": {"type": "STRING", "nullable": True},
         "lines": {
             "type": "ARRAY",
             "items": {

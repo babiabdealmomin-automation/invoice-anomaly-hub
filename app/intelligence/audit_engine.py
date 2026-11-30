@@ -486,7 +486,7 @@ def evaluate_invoice_audit(
                     same_day_nums.append(prev_num)
 
         cumulative_breach = bool(matched_nums) and window_sum >= procurement_threshold
-        same_day_near_limit = bool(same_day_nums) and same_day_sum >= (procurement_threshold * 0.75)
+        same_day_near_limit = bool(same_day_nums)
 
         if has_split_marker or cumulative_breach or same_day_near_limit:
             total_score += w_split
