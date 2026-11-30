@@ -273,14 +273,21 @@ def ingest_invoice_record(
     session.flush()
 
     for line_item in verdict.lines:
+        desc_val = line_item.item_description or line_item.description or f"Item {line_item.line_number}"
+        norm_val = line_item.normalized_item or desc_val.strip().lower()
         line_payload = {
             "invoice_key": fact_inv.invoice_key,
             "line_number": line_item.line_number,
-            "description": line_item.description,
+            "item_description": desc_val,
+            "description": desc_val,
+            "normalized_item": norm_val,
             "quantity": line_item.quantity,
             "unit_price": line_item.unit_price,
             "line_total": line_item.line_total,
             "expected_line_total": line_item.expected_line_total,
+            "is_line_valid": line_item.is_line_valid,
+            "historical_avg_price": line_item.historical_avg_price,
+            "price_deviation_pct": line_item.price_deviation_pct,
             "is_price_anomaly": line_item.is_price_anomaly,
         }
         session.add(FactInvoiceLine(**{k: v for k, v in line_payload.items() if hasattr(FactInvoiceLine, k)}))
@@ -353,7 +360,7 @@ def fetch_invoice_lines_dataframe(session_or_engine, invoice_key: Optional[int] 
                 {
                     "invoice_key": r.invoice_key,
                     "line_number": r.line_number,
-                    "description": r.description,
+                    "description": getattr(r, "item_description", None) or getattr(r, "description", ""),
                     "quantity": float(r.quantity or 0.0),
                     "unit_price": float(r.unit_price or 0.0),
                     "line_total": float(r.line_total or 0.0),
