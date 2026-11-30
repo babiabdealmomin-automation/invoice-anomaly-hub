@@ -1965,11 +1965,6 @@ def main() -> None:
         )
 
         df_invoices["currency"] = df_invoices["currency"].fillna(selected_currency).replace("", selected_currency)
-        if "risk_flags" in df_invoices.columns:
-            import re as _re_f
-            df_invoices["risk_flags"] = df_invoices["summary_notes"].apply(
-                lambda s: ", ".join(dict.fromkeys(_re_f.findall(r"\[([A-Z0-9_]+)\]", str(s or "")))) or "?"
-            )
         df_invoices["summary_notes"] = df_invoices.apply(
             lambda row: localize_audit_notes(
                 row.get("summary_notes"),

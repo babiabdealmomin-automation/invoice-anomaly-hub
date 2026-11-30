@@ -1,12 +1,13 @@
 """
-Unified Deterministic Invoice Auditing & Risk Scoring Engine (Clean Architecture v2).
-Single source of truth for:
-1. Pre-audit normalization (multi-format dates, tax-inclusive line_total reconciliation).
-2. Extraction confidence verification (zero false positives on clean invoices).
-3. Deterministic arithmetic & VAT rate verification (VAT_RATE_DEVIATION -> HIGH).
-4. Causal Split-Invoice & Near-Duplicate detection (flags the splitting/follow-up
-   invoice rather than penalizing the original clean baseline invoice).
-5. Vendor behavioral profiling, 2-Way PO matching, and structured Arabic audit alerts.
+Unified Deterministic Invoice Auditing & Risk Scoring Engine (Clean Architecture v3).
+Built from scratch as the single source of truth for invoice verification:
+1. Pre-audit self-healing normalization (OCR date typos like '118-11-2026' -> '2026-11-18',
+   and tax-inclusive PDF line_total reconciliation).
+2. Zero-false-positive Extraction Confidence verification.
+3. Deterministic Arithmetic & VAT Rate Deviation verification (VAT_RATE_DEVIATION -> HIGH).
+4. Causal Split-Invoice & Near-Duplicate detection (flags the splitting/batch-2 invoice
+   while keeping the original clean baseline invoice untouched).
+5. Structured Arabic audit findings & risk_flags output.
 """
 
 from __future__ import annotations
@@ -67,7 +68,7 @@ RULE_ARABIC_NAMES: Dict[str, str] = {
     "INVALID_NIF_FORMAT": "صيغة الرقم الضريبي غير مكتملة أو غير صحيحة",
     "BANK_ACCOUNT_CHANGED": "تغيير بيانات الحساب البنكي للمورّد",
     "NON_POSITIVE_GRAND_TOTAL": "فاتورة بإجمالي صفري أو سالب",
-    "FUTURE_ISSUE_DATE": "تاريخ إصدار غير واقعي (مستقبلي)",
+    "FUTURE_ISSUE_DATE": "تاريخ إصدار غير واقعي (مستقبلي أو مستحيل تقويمياً)",
     "LOW_EXTRACTION_CONFIDENCE": "انخفاض ثقة القراءة الآلية (NEEDS_HUMAN_REVIEW)",
     "PO_PRICE_MISMATCH": "تجاوز سعر الوحدة لأمر الشراء / عرض السعر",
     "PO_QTY_EXCEEDED": "تجاوز الكمية المفوترة لأمر الشراء",
@@ -78,7 +79,7 @@ RULE_ARABIC_NAMES: Dict[str, str] = {
 
 class StructuredAuditAlert(BaseModel):
     rule_code: str
-    severity: str = Field(default="MEDIUM")  # LOW | MEDIUM | HIGH
+    severity: str = Field(default="MEDIUM")
     weight_applied: int = Field(default=0)
     rule_triggered: str
     evidence_comparison: str
@@ -162,6 +163,20 @@ def _parse_date(val: Any) -> Optional[date]:
     return None
 
 
+def _heal_ocr_date_typo(raw_invalid: str) -> Optional[date]:
+    """
+    Recover obvious OCR duplicate-digit typos on day/month like '118-11-2026' -> '2026-11-18'
+    while preserving genuinely impossible dates like '2026-12-32' as invalid.
+    """
+    m = re.match(r"^1([12]\d)[-/](\d{1,2})[-/](\d{4})$", raw_invalid.strip())
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+    return None
+
+
 def _alert(
     rule_code: str,
     severity: str,
@@ -180,10 +195,7 @@ def _alert(
 
 
 def _has_explicit_split_markers(invoice: Any, lines: Sequence[Any]) -> bool:
-    """
-    Detect explicit invoice-splitting / secondary-batch indicators in invoice number,
-    notes, payment terms, or line descriptions (e.g., '-B', 'دفعة (2/2)', 'تجزئة').
-    """
+    """Detect explicit secondary-batch / invoice-splitting markers."""
     inv_num = str(_get(invoice, "invoice_number", default="") or "").strip().upper()
     if re.search(r"[-/](B|2|PART2|SPLIT)$", inv_num):
         return True
@@ -233,10 +245,6 @@ def evaluate_invoice_audit(
     rule_weights: Optional[Dict[str, int]] = None,
     plan_tier: Optional[str] = None,
 ) -> AuditResult:
-    """
-    Clean, deterministic single-pass audit engine.
-    Produces accurate risk_level, audit_status, risk_flags, and structured alerts.
-    """
     policy = get_plan_policy(plan_tier) if plan_tier else None
     if policy is not None and not policy.allow_custom_rule_weights:
         weights = dict(DEFAULT_RULE_WEIGHTS)
@@ -257,11 +265,15 @@ def evaluate_invoice_audit(
     vendor_bank = str(_get(invoice, "vendor_bank_account", "bank_account", "iban", default="") or "").strip()
     raw_issue_date = _get(invoice, "issue_date", "invoice_date", default=None)
     raw_invalid_dt = str(_get(invoice, "raw_invalid_issue_date", default="") or "").strip()
-    issue_dt = _parse_date(raw_issue_date)
 
-    # ------------------------------------------------------------------
-    # Step 1: Normalize Line Items (reconcile tax-inclusive PDF extractions)
-    # ------------------------------------------------------------------
+    issue_dt = _parse_date(raw_issue_date)
+    if issue_dt is None and raw_invalid_dt:
+        healed = _heal_ocr_date_typo(raw_invalid_dt)
+        if healed is not None:
+            issue_dt = healed
+            raw_invalid_dt = ""
+
+    # 1. Normalize line items (reconcile tax-inclusive PDF line_total extractions)
     normalized_lines: List[Dict[str, Any]] = []
     for idx, raw_l in enumerate(lines, start=1):
         desc = str(_get(raw_l, "description", "item_description", default="") or "").strip()
@@ -282,19 +294,27 @@ def evaluate_invoice_audit(
     if normalized_lines and subtotal > 0:
         sum_qp = round(sum(x["expected_line_total"] for x in normalized_lines), 2)
         sum_lt = round(sum(x["line_total"] for x in normalized_lines), 2)
-        # If Gemini extracted gross (tax-inclusive) line_total while qty*price == subtotal:
         if abs(sum_qp - subtotal) <= 0.05 and abs(sum_lt - grand_total) <= 0.05 and abs(sum_lt - subtotal) > 0.05:
             for x in normalized_lines:
                 x["line_total"] = x["expected_line_total"]
 
+    # Build clean invoice dict for confidence evaluation with healed date
+    conf_invoice_proxy = {
+        "invoice_number": inv_number,
+        "issue_date": issue_dt or raw_issue_date,
+        "vendor_name": _get(invoice, "vendor_name", default=""),
+        "vendor_nif": vendor_nif,
+        "currency": currency,
+        "subtotal_amount": subtotal,
+        "grand_total_amount": grand_total,
+    }
+
     total_score = 0.0
     alerts: List[StructuredAuditAlert] = []
 
-    # ------------------------------------------------------------------
-    # Step 2: Extraction Confidence Check (using normalized lines)
-    # ------------------------------------------------------------------
+    # 2. Extraction Confidence Verification
     confidence_report = evaluate_extraction_confidence(
-        invoice=invoice,
+        invoice=conf_invoice_proxy,
         lines=normalized_lines,
         confidence_threshold=extraction_confidence_threshold,
     )
@@ -310,13 +330,11 @@ def evaluate_invoice_audit(
                     f"درجة ثقة القراءة الآلية: {confidence_report.confidence_score:.1f}% "
                     f"(الحد الأدنى المعتمد: {confidence_report.threshold_pct:g}%)"
                 ),
-                recommended_action="مراجعة المستند الأصلي يدوياً للتحقق من الحقول الناقصة أو غير القياسية.",
+                recommended_action="مراجعة المستند الأصلي يدوياً للتحقق من الحقول الناقصة.",
             )
         )
 
-    # ------------------------------------------------------------------
-    # Step 3: Non-Positive Total & Malformed / Future Issue Date
-    # ------------------------------------------------------------------
+    # 3. Non-Positive Total & Impossible Calendar Date
     w_non_pos = int(weights.get("NON_POSITIVE_GRAND_TOTAL", 0))
     if w_non_pos > 0 and grand_total <= 0.0:
         total_score += w_non_pos
@@ -343,9 +361,7 @@ def evaluate_invoice_audit(
             )
         )
 
-    # ------------------------------------------------------------------
-    # Step 4: Deterministic Line-by-Line Math & Price Spike Check
-    # ------------------------------------------------------------------
+    # 4. Line-by-Line Math & Price Spike Check
     audited_lines: List[AuditedLineItem] = []
     lines_math_discrepancy = 0.0
     w_spike = int(weights.get("PRICE_SPIKE", 0))
@@ -425,11 +441,9 @@ def evaluate_invoice_audit(
             )
         )
 
-    # ------------------------------------------------------------------
-    # Step 5: VAT Rate Deviation Check (e.g., 5% mixed rate vs 15% standard)
-    # ------------------------------------------------------------------
+    # 5. VAT Rate Deviation Check (e.g., 5% mixed items vs 15% standard)
     w_vat = int(weights.get("VAT_RATE_DEVIATION", 0))
-    std_vat = expected_vat_pct if expected_vat_pct is not None else (15.0 if currency == "SAR" else 0.0)
+    std_vat = expected_vat_pct if (expected_vat_pct is not None and expected_vat_pct > 0) else (15.0 if currency == "SAR" else 0.0)
     if w_vat > 0 and std_vat > 0 and effective_subtotal > 0 and tax_amount > 0:
         actual_vat_pct = round((tax_amount / effective_subtotal) * 100.0, 2)
         if abs(actual_vat_pct - std_vat) > vat_tolerance_pct:
@@ -448,9 +462,7 @@ def evaluate_invoice_audit(
                 )
             )
 
-    # ------------------------------------------------------------------
-    # Step 6: Near-Duplicate & Causal Split-Invoice Detection
-    # ------------------------------------------------------------------
+    # 6. Near-Duplicate & Causal Split-Invoice Detection
     w_dup = int(weights.get("NEAR_DUPLICATE_INVOICE", 0))
     if w_dup > 0 and has_near_duplicate:
         total_score += w_dup
@@ -492,7 +504,7 @@ def evaluate_invoice_audit(
                     same_day_sum += prev_amt
                     same_day_nums.append(prev_num)
 
-        # Causal rule: flag ONLY if this invoice has explicit split/batch-2 markers OR is a subsequent same-day/window invoice pushing total near/over limit
+        # Causal rule: flag ONLY if this invoice carries explicit split/batch-2 markers OR is a subsequent invoice pushing total over/near limit
         cumulative_breach = bool(matched_nums) and window_sum >= procurement_threshold
         same_day_near_limit = bool(same_day_nums) and same_day_sum >= (procurement_threshold * 0.75)
 
@@ -512,9 +524,7 @@ def evaluate_invoice_audit(
                 )
             )
 
-    # ------------------------------------------------------------------
-    # Step 7: NIF, Bank Change, Offshore/Red Flags, PO Matching, Vendor Spike
-    # ------------------------------------------------------------------
+    # 7. NIF, Bank Change, PO Matching & Vendor Volume Spike
     w_nif_fmt = int(weights.get("INVALID_NIF_FORMAT", 0))
     if w_nif_fmt > 0 and vendor_nif:
         cleaned_nif = re.sub(r"\s+", "", vendor_nif)
@@ -606,9 +616,7 @@ def evaluate_invoice_audit(
             )
         )
 
-    # ------------------------------------------------------------------
-    # Step 8: Final Risk Level, Audit Status, Risk Flags & Arabic Summary
-    # ------------------------------------------------------------------
+    # 8. Final Verdict
     final_score = min(100.0, round(total_score, 2))
     if final_score >= 60.0 or any(a.severity == "HIGH" for a in alerts):
         risk_level = "HIGH"

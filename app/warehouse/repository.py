@@ -1,255 +1,325 @@
-﻿from datetime import timedelta
+"""
+Warehouse Ingestion & Analytical Query Repository (Star Schema Layer).
+Rebuilt from scratch to delegate 100% of auditing, VAT checking, confidence scoring,
+and split/duplicate detection to `app.intelligence.audit_engine.evaluate_invoice_audit`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Sequence
+
 import pandas as pd
-from sqlalchemy import func, select
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from app.intelligence.audit_engine import evaluate_invoice_intelligence
-from app.schemas import ExtractedInvoice, IntelligenceVerdict
-from app.warehouse.models import Base, DimDate, DimVendor, FactInvoice, FactInvoiceLine
+
+from app.intelligence.audit_engine import evaluate_invoice_audit
+from app.warehouse.models import DimDate, DimVendor, FactInvoice, FactInvoiceLine
 
 
-def init_schema(engine) -> None:
-    Base.metadata.create_all(bind=engine)
+def _get(obj: Any, *names: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    for name in names:
+        if isinstance(obj, dict):
+            if name in obj and obj[name] is not None:
+                return obj[name]
+        else:
+            val = getattr(obj, name, None)
+            if val is not None:
+                return val
+    return default
 
 
-def reset_warehouse(engine) -> None:
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
+def _float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None:
+            return default
+        num = float(val)
+        return default if num != num else num
+    except (TypeError, ValueError):
+        return default
 
 
-def _get_or_create_vendor(session: Session, invoice: ExtractedInvoice) -> tuple[DimVendor, str | None]:
-    canonical = invoice.vendor_name.strip()
-    vendor = session.execute(select(DimVendor).where(DimVendor.canonical_name == canonical)).scalar_one_or_none()
+def _parse_date_safe(val: Any) -> Optional[date]:
+    if val is None:
+        return None
+    if isinstance(val, date):
+        return val
+    txt = str(val).strip()
+    if not txt:
+        return None
+    part = txt.split()[0]
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(part[:10], fmt).date()
+        except ValueError:
+            continue
+    m = re.match(r"^1([12]\d)[-/](\d{1,2})[-/](\d{4})$", part)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+    return None
+
+
+def _get_or_create_vendor(session: Session, vendor_name: str, tax_id: Optional[str], bank_account: Optional[str]) -> DimVendor:
+    clean_name = (vendor_name or "Unknown Vendor").strip()
+    norm_key = clean_name.lower()
+    vendor = session.query(DimVendor).filter(func.lower(DimVendor.canonical_name) == norm_key).first()
     if vendor is None:
         vendor = DimVendor(
-            canonical_name=canonical,
-            tax_identifier=invoice.tax_identifier,
-            default_currency=invoice.currency.upper(),
+            canonical_name=clean_name,
+            tax_identifier=tax_id,
+            bank_account=bank_account,
         )
         session.add(vendor)
         session.flush()
-        return vendor, None
+    else:
+        if tax_id and not getattr(vendor, "tax_identifier", None):
+            vendor.tax_identifier = tax_id
+        if bank_account and not getattr(vendor, "bank_account", None):
+            vendor.bank_account = bank_account
+    return vendor
 
-    prev_nif = vendor.tax_identifier
-    if not vendor.tax_identifier and invoice.tax_identifier:
-        vendor.tax_identifier = invoice.tax_identifier
-    return vendor, prev_nif
 
-
-def _get_or_create_date(session: Session, dt) -> DimDate:
-    d_key = int(dt.strftime("%Y%m%d"))
-    dim_dt = session.get(DimDate, d_key)
+def _get_or_create_date(session: Session, dt: Optional[date]) -> Optional[DimDate]:
+    if dt is None:
+        return None
+    date_key = int(dt.strftime("%Y%m%d"))
+    dim_dt = session.query(DimDate).filter(DimDate.date_key == date_key).first()
     if dim_dt is None:
-        quarter = ((dt.month - 1) // 3) + 1
         dim_dt = DimDate(
-            date_key=d_key,
+            date_key=date_key,
             full_date=dt,
             year=dt.year,
-            quarter=quarter,
             month=dt.month,
             day=dt.day,
+            quarter=(dt.month - 1) // 3 + 1,
         )
         session.add(dim_dt)
         session.flush()
     return dim_dt
 
 
-def _historical_avg_prices(session: Session, vendor_key: int) -> dict[str, float]:
-    rows = session.execute(
-        select(
-            FactInvoiceLine.normalized_item,
-            func.avg(FactInvoiceLine.unit_price),
-            func.count(FactInvoiceLine.line_key),
-        )
-        .join(FactInvoice, FactInvoice.invoice_key == FactInvoiceLine.invoice_key)
-        .where(FactInvoice.vendor_key == vendor_key)
-        .group_by(FactInvoiceLine.normalized_item)
-        .having(func.count(FactInvoiceLine.line_key) >= 1)
-    ).all()
-    return {item: float(avg_p) for item, avg_p, _ in rows if avg_p is not None}
-
-
-def _check_near_duplicate(session: Session, vendor_key: int, invoice: ExtractedInvoice, window_days: int = 7) -> bool:
-    start_dt = invoice.issue_date - timedelta(days=window_days)
-    end_dt = invoice.issue_date + timedelta(days=window_days)
-    existing = session.execute(
-        select(FactInvoice.invoice_key)
-        .join(DimDate, DimDate.date_key == FactInvoice.date_key)
-        .where(
-            FactInvoice.vendor_key == vendor_key,
-            func.abs(FactInvoice.grand_total_amount - float(invoice.grand_total_amount)) <= 0.01,
-            DimDate.full_date >= start_dt,
-            DimDate.full_date <= end_dt,
-        )
-        .limit(1)
-    ).first()
-    return existing is not None
-
-
-def _recent_vendor_totals(session: Session, vendor_key: int, invoice: ExtractedInvoice, window_days: int = 7) -> list[float]:
-    start_dt = invoice.issue_date - timedelta(days=window_days)
-    end_dt = invoice.issue_date + timedelta(days=window_days)
-    rows = session.execute(
-        select(FactInvoice.grand_total_amount)
-        .join(DimDate, DimDate.date_key == FactInvoice.date_key)
-        .where(
-            FactInvoice.vendor_key == vendor_key,
-            DimDate.full_date >= start_dt,
-            DimDate.full_date <= end_dt,
-        )
-    ).all()
-    return [float(r[0]) for r in rows if r[0] is not None]
+def is_duplicate_file_hash(session: Session, file_sha256: str) -> bool:
+    if not file_sha256:
+        return False
+    return session.query(FactInvoice.invoice_key).filter(FactInvoice.file_sha256 == file_sha256).first() is not None
 
 
 def ingest_invoice_record(
     session: Session,
-    invoice: ExtractedInvoice,
-    lines: list[dict],
-    file_sha256: str,
-    source_filename: str,
+    invoice: Any,
+    lines: Sequence[Any],
+    file_sha256: Optional[str] = None,
+    source_filename: str = "uploaded_invoice",
     price_spike_threshold_pct: float = 25.0,
     near_duplicate_days: int = 7,
-    procurement_threshold: float = 3_500_000.0,
-    rule_weights: dict[str, int] | None = None,
-) -> dict:
-    dup = session.execute(select(FactInvoice).where(FactInvoice.file_sha256 == file_sha256)).scalar_one_or_none()
-    if dup is not None:
-        return {
-            "status": "DUPLICATE",
-            "invoice_key": dup.invoice_key,
-            "risk_score": dup.risk_score,
-            "risk_level": dup.risk_level,
-            "message": "Exact file hash already exists in warehouse.",
-        }
+    procurement_threshold: float = 100000.0,
+    expected_vat_pct: Optional[float] = None,
+    vat_tolerance_pct: float = 0.5,
+    rule_weights: Optional[Dict[str, int]] = None,
+    reference_po_items: Optional[Sequence[Any]] = None,
+    po_reference_number: str = "PO-REF",
+    po_vendor_name: str = "",
+    plan_tier: Optional[str] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Single clean ingestion & audit pipeline:
+    1. Deduplicates by SHA-256 file hash.
+    2. Loads vendor historical context (prior invoices & line item unit prices).
+    3. Executes `evaluate_invoice_audit` as the sole decision maker.
+    4. Persists DimVendor, DimDate, FactInvoice, and FactInvoiceLine into SQLite.
+    """
+    if file_sha256 and is_duplicate_file_hash(session, file_sha256):
+        return {"status": "DUPLICATE_FILE", "file_sha256": file_sha256}
 
-    vendor, known_nif = _get_or_create_vendor(session, invoice)
-    dim_date = _get_or_create_date(session, invoice.issue_date)
-    hist_prices = _historical_avg_prices(session, vendor.vendor_key)
-    near_dup = _check_near_duplicate(session, vendor.vendor_key, invoice, window_days=near_duplicate_days)
-    recent_totals = _recent_vendor_totals(session, vendor.vendor_key, invoice, window_days=near_duplicate_days)
+    vendor_name = str(_get(invoice, "vendor_name", default="Unknown Vendor") or "Unknown Vendor").strip()
+    tax_id = str(_get(invoice, "tax_identifier", "vendor_nif", "tax_id", default="") or "").strip() or None
+    bank_acc = str(_get(invoice, "bank_account", "vendor_bank_account", "iban", default="") or "").strip() or None
+    inv_number = str(_get(invoice, "invoice_number", default="N/A") or "N/A").strip()
+    currency = str(_get(invoice, "currency", default="SAR") or "SAR").strip()
+    subtotal = _float(_get(invoice, "subtotal_amount", default=0.0))
+    tax_amt = _float(_get(invoice, "tax_amount", default=0.0))
+    discount_amt = _float(_get(invoice, "discount_amount", default=0.0))
+    grand_total = _float(_get(invoice, "grand_total_amount", default=0.0))
+    raw_dt = _get(invoice, "issue_date", "invoice_date", default=None)
+    parsed_dt = _parse_date_safe(raw_dt)
 
-    verdict: IntelligenceVerdict = evaluate_invoice_intelligence(
+    vendor = _get_or_create_vendor(session, vendor_name, tax_id, bank_acc)
+    dim_date = _get_or_create_date(session, parsed_dt)
+
+    # Query prior invoices for this vendor to supply historical context
+    prior_invoices = (
+        session.query(FactInvoice)
+        .filter(FactInvoice.vendor_key == vendor.vendor_key)
+        .all()
+    )
+    recent_vendor_invoices: List[Dict[str, Any]] = []
+    has_near_duplicate = False
+    for p_inv in prior_invoices:
+        p_amt = float(getattr(p_inv, "grand_total_amount", 0.0) or 0.0)
+        p_dt = _parse_date_safe(getattr(p_inv, "invoice_date", None))
+        recent_vendor_invoices.append(
+            {
+                "invoice_number": getattr(p_inv, "invoice_number", ""),
+                "grand_total_amount": p_amt,
+                "invoice_date": p_dt,
+            }
+        )
+        if abs(p_amt - grand_total) <= 0.05 and grand_total > 0:
+            if parsed_dt is None or p_dt is None or abs((parsed_dt - p_dt).days) <= near_duplicate_days:
+                has_near_duplicate = True
+
+    hist_prices: Dict[str, float] = {}
+    if prior_invoices:
+        prior_keys = [p.invoice_key for p in prior_invoices]
+        prior_lines = (
+            session.query(FactInvoiceLine)
+            .filter(FactInvoiceLine.invoice_key.in_(prior_keys))
+            .all()
+        )
+        grouped_prices: Dict[str, List[float]] = {}
+        for pl in prior_lines:
+            desc_k = str(getattr(pl, "description", "") or "").strip().lower()
+            up_v = float(getattr(pl, "unit_price", 0.0) or 0.0)
+            if desc_k and up_v > 0:
+                grouped_prices.setdefault(desc_k, []).append(up_v)
+        hist_prices = {k: sum(v) / len(v) for k, v in grouped_prices.items() if v}
+
+    verdict = evaluate_invoice_audit(
         invoice=invoice,
         lines=lines,
-        historical_item_prices=hist_prices,
-        has_near_duplicate=near_dup,
+        historical_avg_prices=hist_prices,
+        recent_vendor_invoices=recent_vendor_invoices,
+        known_vendor_nif=getattr(vendor, "tax_identifier", None),
+        known_vendor_bank=getattr(vendor, "bank_account", None),
         price_spike_threshold_pct=price_spike_threshold_pct,
-        known_vendor_nif=known_nif,
-        split_invoice_candidates=recent_totals,
+        near_duplicate_days=near_duplicate_days,
         procurement_threshold=procurement_threshold,
+        expected_vat_pct=expected_vat_pct,
+        vat_tolerance_pct=vat_tolerance_pct,
+        reference_po_items=reference_po_items,
+        po_reference_number=po_reference_number,
+        po_vendor_name=po_vendor_name,
+        has_near_duplicate=has_near_duplicate,
         rule_weights=rule_weights,
+        plan_tier=plan_tier,
     )
 
-    fact = FactInvoice(
+    effective_hash = file_sha256 or hashlib.sha256(
+        f"{vendor_name}|{inv_number}|{grand_total}|{source_filename}".encode("utf-8")
+    ).hexdigest()
+
+    fact_inv = FactInvoice(
         vendor_key=vendor.vendor_key,
-        date_key=dim_date.date_key,
-        invoice_number=invoice.invoice_number,
-        file_sha256=file_sha256,
-        source_filename=source_filename,
-        currency=invoice.currency.upper(),
-        subtotal_amount=float(invoice.subtotal_amount),
-        tax_amount=float(invoice.tax_amount),
-        discount_amount=float(invoice.discount_amount),
-        grand_total_amount=float(invoice.grand_total_amount),
-        expected_total=verdict.expected_total,
+        date_key=dim_date.date_key if dim_date else None,
+        invoice_number=inv_number,
+        invoice_date=parsed_dt.isoformat() if parsed_dt else None,
+        currency=currency,
+        subtotal_amount=subtotal,
+        tax_amount=tax_amt,
+        discount_amount=discount_amt,
+        grand_total_amount=grand_total,
+        expected_grand_total=verdict.expected_grand_total,
         discrepancy_amount=verdict.discrepancy_amount,
         audit_status=verdict.audit_status,
         risk_score=verdict.risk_score,
         risk_level=verdict.risk_level,
-        risk_flags=",".join(verdict.risk_flags),
         summary_notes=verdict.summary_notes,
+        file_sha256=effective_hash,
+        source_filename=source_filename,
     )
-    session.add(fact)
+    session.add(fact_inv)
     session.flush()
 
-    for ln in verdict.lines:
+    for line_item in verdict.lines:
         session.add(
             FactInvoiceLine(
-                invoice_key=fact.invoice_key,
-                line_number=ln.line_number,
-                item_description=ln.item_description,
-                normalized_item=ln.normalized_item,
-                quantity=ln.quantity,
-                unit_price=ln.unit_price,
-                line_total=ln.line_total,
-                expected_line_total=ln.expected_line_total,
-                is_line_valid=1 if ln.is_line_valid else 0,
-                historical_avg_price=ln.historical_avg_price,
-                price_deviation_pct=ln.price_deviation_pct,
-                is_price_anomaly=1 if ln.is_price_anomaly else 0,
+                invoice_key=fact_inv.invoice_key,
+                line_number=line_item.line_number,
+                description=line_item.description,
+                quantity=line_item.quantity,
+                unit_price=line_item.unit_price,
+                line_total=line_item.line_total,
+                expected_line_total=line_item.expected_line_total,
+                is_price_anomaly=line_item.is_price_anomaly,
             )
         )
 
     session.commit()
     return {
-        "status": verdict.audit_status,
-        "invoice_key": fact.invoice_key,
-        "risk_score": verdict.risk_score,
+        "status": "INGESTED",
+        "invoice_key": fact_inv.invoice_key,
         "risk_level": verdict.risk_level,
+        "risk_score": verdict.risk_score,
+        "audit_status": verdict.audit_status,
         "risk_flags": verdict.risk_flags,
-        "discrepancy_amount": verdict.discrepancy_amount,
-        "summary_notes": verdict.summary_notes,
     }
 
 
-def fetch_invoices_dataframe(engine) -> pd.DataFrame:
-    query = """
-    SELECT
-        fi.invoice_key,
-        fi.invoice_number,
-        dv.canonical_name AS vendor_name,
-        dd.full_date AS issue_date,
-        fi.currency,
-        fi.subtotal_amount,
-        fi.tax_amount,
-        fi.discount_amount,
-        fi.grand_total_amount,
-        fi.expected_total,
-        fi.discrepancy_amount,
-        fi.audit_status,
-        fi.risk_score,
-        fi.risk_level,
-        fi.risk_flags,
-        fi.summary_notes,
-        fi.source_filename
-    FROM fact_invoices fi
-    JOIN dim_vendors dv ON dv.vendor_key = fi.vendor_key
-    JOIN dim_dates dd ON dd.date_key = fi.date_key
-    ORDER BY fi.invoice_key DESC
-    """
-    return pd.read_sql(query, engine)
+def fetch_invoices_dataframe(session: Session) -> pd.DataFrame:
+    """Return all ingested invoices joined with vendor names for dashboard & export."""
+    rows = (
+        session.query(FactInvoice, DimVendor.canonical_name, DimVendor.tax_identifier)
+        .outerjoin(DimVendor, FactInvoice.vendor_key == DimVendor.vendor_key)
+        .order_by(FactInvoice.invoice_key.desc())
+        .all()
+    )
+    records: List[Dict[str, Any]] = []
+    for inv, v_name, v_nif in rows:
+        notes_txt = str(getattr(inv, "summary_notes", "") or "")
+        flags = list(dict.fromkeys(re.findall(r"\[([A-Z0-9_]+)\]", notes_txt)))
+        records.append(
+            {
+                "invoice_key": inv.invoice_key,
+                "invoice_number": inv.invoice_number,
+                "vendor_name": v_name or "Unknown",
+                "vendor_nif": v_nif or "",
+                "invoice_date": inv.invoice_date or "",
+                "source_filename": getattr(inv, "source_filename", "") or "",
+                "currency": inv.currency or "SAR",
+                "subtotal_amount": float(inv.subtotal_amount or 0.0),
+                "tax_amount": float(inv.tax_amount or 0.0),
+                "discount_amount": float(inv.discount_amount or 0.0),
+                "grand_total_amount": float(inv.grand_total_amount or 0.0),
+                "expected_grand_total": float(inv.expected_grand_total or 0.0),
+                "discrepancy_amount": float(inv.discrepancy_amount or 0.0),
+                "audit_status": getattr(inv, "audit_status", "PASSED") or "PASSED",
+                "risk_score": float(inv.risk_score or 0.0),
+                "risk_level": inv.risk_level or "LOW",
+                "risk_flags": ", ".join(flags) if flags else "—",
+                "review_status": getattr(inv, "review_status", "PENDING") or "PENDING",
+                "reviewer_note": getattr(inv, "reviewer_note", "") or "",
+                "summary_notes": notes_txt,
+            }
+        )
+    return pd.DataFrame(records)
 
 
-def fetch_vendor_spend_dataframe(engine) -> pd.DataFrame:
-    query = """
-    SELECT
-        dv.canonical_name AS vendor_name,
-        COUNT(fi.invoice_key) AS invoice_count,
-        SUM(fi.grand_total_amount) AS total_spend,
-        SUM(ABS(fi.discrepancy_amount)) AS total_discrepancy,
-        ROUND(AVG(fi.risk_score), 1) AS avg_risk_score
-    FROM fact_invoices fi
-    JOIN dim_vendors dv ON dv.vendor_key = fi.vendor_key
-    GROUP BY dv.vendor_key, dv.canonical_name
-    ORDER BY total_spend DESC
-    """
-    return pd.read_sql(query, engine)
-
-
-def fetch_lines_for_invoice(engine, invoice_key: int) -> pd.DataFrame:
-    query = """
-    SELECT
-        line_number,
-        item_description,
-        quantity,
-        unit_price,
-        line_total,
-        expected_line_total,
-        is_line_valid,
-        historical_avg_price,
-        price_deviation_pct,
-        is_price_anomaly
-    FROM fact_invoice_lines
-    WHERE invoice_key = :inv_key
-    ORDER BY line_number ASC
-    """
-    return pd.read_sql(query, engine, params={"inv_key": int(invoice_key)})
+def fetch_invoice_lines_dataframe(session: Session, invoice_key: Optional[int] = None) -> pd.DataFrame:
+    """Return line-level audit details for a specific invoice or all invoices."""
+    q = session.query(FactInvoiceLine)
+    if invoice_key is not None:
+        q = q.filter(FactInvoiceLine.invoice_key == int(invoice_key))
+    rows = q.order_by(FactInvoiceLine.invoice_key.asc(), FactInvoiceLine.line_number.asc()).all()
+    return pd.DataFrame(
+        [
+            {
+                "invoice_key": r.invoice_key,
+                "line_number": r.line_number,
+                "description": r.description,
+                "quantity": float(r.quantity or 0.0),
+                "unit_price": float(r.unit_price or 0.0),
+                "line_total": float(r.line_total or 0.0),
+                "expected_line_total": float(r.expected_line_total or 0.0),
+                "is_price_anomaly": bool(getattr(r, "is_price_anomaly", False)),
+            }
+            for r in rows
+        ]
+    )
