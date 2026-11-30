@@ -73,21 +73,39 @@ def parse_invoice_pdf_native(file_bytes: bytes, api_key: str | None = None) -> t
     if not resolved_key:
         raise RuntimeError("GEMINI_API_KEY is missing. Set it in .env or sidebar.")
 
+    import time as _time
     client = genai.Client(api_key=resolved_key)
     uploaded_doc = client.files.upload(
         file=BytesIO(file_bytes),
         config={"mime_type": "application/pdf"},
     )
+    candidate_models = list(
+        dict.fromkeys([settings.GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"])
+    )
+    response = None
+    last_err = None
     try:
-        response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=[uploaded_doc, EXTRACTION_PROMPT],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=INVOICE_SCHEMA,
-                temperature=0.0,
-            ),
-        )
+        for idx, model_name in enumerate(candidate_models):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[uploaded_doc, EXTRACTION_PROMPT],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=INVOICE_SCHEMA,
+                        temperature=0.0,
+                    ),
+                )
+                break
+            except Exception as exc:
+                last_err = exc
+                err_txt = str(exc)
+                if any(k in err_txt for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404")):
+                    _time.sleep(1.2 * (idx + 1))
+                    continue
+                raise
+        if response is None and last_err is not None:
+            raise last_err
     finally:
         try:
             client.files.delete(name=uploaded_doc.name)
