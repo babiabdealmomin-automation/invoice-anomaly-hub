@@ -171,46 +171,46 @@ def enforce_vat_and_split_audit_flags(
         record.risk_level = "HIGH"
         record.summary_notes = f"{' || '.join(extra_notes)} || {existing_notes}".strip(" |")
         session.commit()
-                        lower_name = uploaded.name.lower()
-                        if lower_name.endswith(".pdf"):
-                            invoice, lines = parse_invoice_pdf_native(file_bytes, api_key=effective_api_key)
-                            # Normalize tax-inclusive line_total if qty * unit_price equals subtotal_amount
-                            if lines and float(getattr(invoice, "subtotal_amount", 0.0) or 0.0) > 0:
-                                qp_sum = round(sum(float(l.quantity) * float(l.unit_price) for l in lines), 2)
-                                lt_sum = round(sum(float(l.line_total) for l in lines), 2)
-                                sub_amt = float(invoice.subtotal_amount)
-                                gt_amt = float(getattr(invoice, "grand_total_amount", 0.0) or 0.0)
-                                if abs(qp_sum - sub_amt) <= 0.05 and abs(lt_sum - gt_amt) <= 0.05 and abs(lt_sum - sub_amt) > 0.05:
-                                    for l in lines:
-                                        l.line_total = round(float(l.quantity) * float(l.unit_price), 2)
-                            conf_report = evaluate_extraction_confidence(
-                                invoice, lines, confidence_threshold=float(confidence_threshold)
-                            )
-                            is_future_dt, dt_warn = evaluate_issue_date_realism(invoice, lang=lang)
-                            if is_future_dt:
-                                date_warnings.append(dt_warn)
-                            res = ingest_invoice_record(
-                                session=session,
-                                invoice=invoice,
-                                lines=lines,
-                                file_sha256=base_hash,
-                                source_filename=uploaded.name,
-                                price_spike_threshold_pct=spike_pct,
-                                near_duplicate_days=dup_days,
-                                procurement_threshold=float(proc_threshold),
-                                rule_weights=active_weights,
-                            )
-                            if isinstance(res, dict):
-                                enforce_vat_and_split_audit_flags(
-                                    session=session,
-                                    invoice_key=res.get("invoice_key"),
-                                    invoice=invoice,
-                                    expected_vat_pct=float(vat_rate_pct),
-                                    vat_tolerance_pct=float(vat_tolerance_pct),
-                                    procurement_threshold=float(proc_threshold),
-                                    near_duplicate_days=dup_days,
-                                    rule_weights=active_weights,
-                                )
+        lower_name = uploaded.name.lower()
+        if lower_name.endswith(".pdf"):
+            invoice, lines = parse_invoice_pdf_native(file_bytes, api_key=effective_api_key)
+            # Normalize tax-inclusive line_total if qty * unit_price equals subtotal_amount
+            if lines and float(getattr(invoice, "subtotal_amount", 0.0) or 0.0) > 0:
+                qp_sum = round(sum(float(l.quantity) * float(l.unit_price) for l in lines), 2)
+                lt_sum = round(sum(float(l.line_total) for l in lines), 2)
+                sub_amt = float(invoice.subtotal_amount)
+                gt_amt = float(getattr(invoice, "grand_total_amount", 0.0) or 0.0)
+                if abs(qp_sum - sub_amt) <= 0.05 and abs(lt_sum - gt_amt) <= 0.05 and abs(lt_sum - sub_amt) > 0.05:
+                    for l in lines:
+                        l.line_total = round(float(l.quantity) * float(l.unit_price), 2)
+            conf_report = evaluate_extraction_confidence(
+                invoice, lines, confidence_threshold=float(confidence_threshold)
+            )
+            is_future_dt, dt_warn = evaluate_issue_date_realism(invoice, lang=lang)
+            if is_future_dt:
+                date_warnings.append(dt_warn)
+            res = ingest_invoice_record(
+                session=session,
+                invoice=invoice,
+                lines=lines,
+                file_sha256=base_hash,
+                source_filename=uploaded.name,
+                price_spike_threshold_pct=spike_pct,
+                near_duplicate_days=dup_days,
+                procurement_threshold=float(proc_threshold),
+                rule_weights=active_weights,
+            )
+            if isinstance(res, dict):
+                enforce_vat_and_split_audit_flags(
+                    session=session,
+                    invoice_key=res.get("invoice_key"),
+                    invoice=invoice,
+                    expected_vat_pct=float(vat_rate_pct),
+                    vat_tolerance_pct=float(vat_tolerance_pct),
+                    procurement_threshold=float(proc_threshold),
+                    near_duplicate_days=dup_days,
+                    rule_weights=active_weights,
+                )
 # ... existing code ...
         df_invoices["currency"] = df_invoices["currency"].fillna(selected_currency).replace("", selected_currency)
         if "risk_flags" in df_invoices.columns:
@@ -220,4 +220,9 @@ def enforce_vat_and_split_audit_flags(
         df_invoices["summary_notes"] = df_invoices.apply(
             lambda row: localize_audit_notes(
                 row.get("summary_notes"),
+                row.get("risk_level"),
+                lang,
+            ),
+            axis=1,
+        )
 # ... existing code ...
