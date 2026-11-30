@@ -313,3 +313,78 @@ def fetch_invoice_lines_dataframe(session: Session, invoice_key: Optional[int] =
             for r in rows
         ]
     )
+
+
+# ---------------------------------------------------------------------------
+# Compatibility exports required by app/ui/streamlit_app.py
+# ---------------------------------------------------------------------------
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from app.warehouse.models import Base
+
+def get_engine(db_url: str):
+    connect_args = {"check_same_thread": False} if str(db_url).startswith("sqlite") else {}
+    return create_engine(db_url, connect_args=connect_args, future=True)
+
+def init_db(engine) -> None:
+    Base.metadata.create_all(bind=engine)
+
+def get_session_factory(engine):
+    return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+def get_session(engine):
+    SessionLocal = get_session_factory(engine)
+    return SessionLocal()
+
+def reset_warehouse(session: Session) -> None:
+    session.query(FactInvoiceLine).delete()
+    session.query(FactInvoice).delete()
+    session.query(DimVendor).delete()
+    session.query(DimDate).delete()
+    session.commit()
+
+def clear_all_invoices(session: Session) -> None:
+    reset_warehouse(session)
+
+def fetch_dashboard_kpis(session: Session) -> Dict[str, Any]:
+    df = fetch_invoices_dataframe(session)
+    if df.empty:
+        return {
+            "total_invoices": 0,
+            "total_spend": 0.0,
+            "high_risk_count": 0,
+            "medium_risk_count": 0,
+            "low_risk_count": 0,
+            "total_discrepancy": 0.0,
+        }
+    return {
+        "total_invoices": int(len(df)),
+        "total_spend": float(df["grand_total_amount"].sum()),
+        "high_risk_count": int((df["risk_level"] == "HIGH").sum()),
+        "medium_risk_count": int((df["risk_level"] == "MEDIUM").sum()),
+        "low_risk_count": int((df["risk_level"] == "LOW").sum()),
+        "total_discrepancy": float(df["discrepancy_amount"].abs().sum()),
+    }
+
+
+def init_schema(engine) -> None:
+    init_db(engine)
+
+def fetch_lines_for_invoice(session: Session, invoice_key: int) -> pd.DataFrame:
+    return fetch_invoice_lines_dataframe(session, invoice_key=invoice_key)
+
+def fetch_vendor_spend_dataframe(session: Session) -> pd.DataFrame:
+    df = fetch_invoices_dataframe(session)
+    if df.empty:
+        return pd.DataFrame(columns=["vendor_name", "invoice_count", "total_spend", "high_risk_count"])
+    grouped = (
+        df.groupby("vendor_name", as_index=False)
+        .agg(
+            invoice_count=("invoice_key", "count"),
+            total_spend=("grand_total_amount", "sum"),
+            high_risk_count=("risk_level", lambda s: int((s == "HIGH").sum())),
+        )
+        .sort_values(by="total_spend", ascending=False)
+        .reset_index(drop=True)
+    )
+    return grouped
