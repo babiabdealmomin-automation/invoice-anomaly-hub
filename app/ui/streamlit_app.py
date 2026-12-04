@@ -1375,7 +1375,7 @@ def main() -> None:
                                 st.rerun()
 
         # 2. Central Subscription Plan Binding & Policy Resolution
-        current_plan_tier = get_workspace_plan(active_ws_slug)
+        current_plan_tier = "enterprise"
         with st.expander(t("sidebar_subscription", lang), expanded=True):
             selected_plan = st.selectbox(
                 t("subscription_tier_label", lang),
