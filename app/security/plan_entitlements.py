@@ -15,7 +15,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Sequence
 from pydantic import BaseModel, Field
 
 VALID_PLANS = ("starter", "pro", "enterprise")
-DEFAULT_PLAN = "pro"
+DEFAULT_PLAN = "enterprise"
 
 
 class PlanEntitlementError(PermissionError):
